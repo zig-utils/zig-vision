@@ -13,8 +13,8 @@
             .hash = "zig_image-0.1.2-px4aXGYcAgDwReBBFGeXBSXHHRwC8PKn8YDwrQzkDScn",
         },
         .ml = .{
-            .url = "https://registry.pantry.dev/zig/packages/zig-ml/0.1.1/tarball",
-            .hash = "zig_ml-0.1.1-d2H2izl3AQDwg5sKQq8_ko-x6S23XlatuyYJZqdHYhT8",
+            .url = "https://registry.pantry.dev/zig/packages/zig-ml/0.2.0/tarball",
+            .hash = "zig_ml-0.2.0-d2H2i_2kAQAORUK68hq2DRNMZLfirP-9vPiTl5Xr4n0t",
         },
     },
     .paths = .{

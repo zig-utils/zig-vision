@@ -111,14 +111,31 @@ typedef struct zv_bundle_eval_out_t {
   uint32_t pseudo_accepted;
 } zv_bundle_eval_out_t;
 
+typedef struct {
+  uint32_t size;
+  uint32_t row_count;
+  uint32_t plants_detected;
+  uint32_t weed_patch_count;
+  float row_angle_deg;
+  float estimated_row_spacing_cm;
+  float plants_per_m2;
+  float emergence_uniformity_pct;
+  float row_gap_pct;
+  float crop_cover_pct;
+  float inter_row_weed_cover_pct;
+  float spot_spray_grid_8x8[64];
+} zv_stand_and_weed_out_t;
+
 uint32_t zv_version_v1(void);
 uint32_t zv_backend_kind_v1(void);
 zv_status_t zv_analyze_plant_encoded_v1(const uint8_t *bytes, size_t len, float min_blur_var, float known_px_per_mm, zv_plant_analysis_out_t *out);
 zv_status_t zv_analyze_soil_encoded_v1(const uint8_t *bytes, size_t len, float min_blur_var, float known_px_per_mm, uint8_t has_dry_baseline, zv_soil_surface_out_t *out);
 zv_status_t zv_analyze_vess_encoded_v1(const uint8_t *bytes, size_t len, float min_blur_var, float known_px_per_mm, zv_vess_out_t *out);
+zv_status_t zv_analyze_stand_and_weeds_encoded_v1(const uint8_t *bytes, size_t len, float gsd_cm, zv_stand_and_weed_out_t *out);
 zv_status_t zv_scan_drone_frame_encoded_v1(const uint8_t *bytes, size_t len, uint32_t tile_size, float overlap, float gsd_cm, zv_drone_box_out_t *out_boxes, size_t out_cap, size_t *out_count);
 zv_status_t zv_scan_drone_frame_neural_v1(const uint8_t *bytes, size_t len, uint32_t tile_size, float overlap, float gsd_cm, void *encoder_handle, void *bundle_handle, zv_drone_box_out_t *out_boxes, size_t out_cap, size_t *out_count);
 zv_status_t zv_multispectral_change_v1(const float *base_red, const float *base_nir, const float *curr_red, const float *curr_nir, uint32_t width, uint32_t height, float min_drop, float min_z, uint32_t min_patch_px, float weather_mult, zv_macro_waypoint_out_t *out_waypoints, size_t out_cap, size_t *out_count);
+zv_status_t zv_multispectral_5band_change_v1(const float *base_green, const float *base_red, const float *base_red_edge, const float *base_nir, const float *curr_green, const float *curr_red, const float *curr_red_edge, const float *curr_nir, const float *curr_thermal_c, uint32_t width, uint32_t height, float min_drop, float min_z, uint32_t min_patch_px, float weather_mult, zv_macro_waypoint_out_t *out_waypoints, size_t out_cap, size_t *out_count);
 zv_status_t zv_multispectral_geotiff_change_v1(const uint8_t *base_red_tiff, size_t base_red_len, const uint8_t *base_nir_tiff, size_t base_nir_len, const uint8_t *curr_red_tiff, size_t curr_red_len, const uint8_t *curr_nir_tiff, size_t curr_nir_len, float min_drop, float min_z, uint32_t min_patch_px, float weather_mult, zv_macro_waypoint_out_t *out_waypoints, size_t out_cap, size_t *out_count);
 zv_status_t zv_score_neural_head_v1(const uint8_t *head_safetensors, size_t head_len, const float *embedding, size_t emb_dim, float temperature, float *out_l1_probs, float *out_l2_probs, size_t l2_cap, size_t *out_l2_len, float *out_severity_pct);
 zv_status_t zv_train_head_v1(const float *embeddings, const uint32_t *l1_targets, const float *l2_targets, const float *severities, const uint8_t *tiers, size_t num_samples, size_t emb_dim, size_t num_classes, uint32_t epochs, float lr, uint8_t *out_buf, size_t out_cap, size_t *out_len, float *out_final_loss);

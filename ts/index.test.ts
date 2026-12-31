@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  analyzeCropStandAndRowWeeds,
   analyzePlantImage,
   analyzeSoilSurfaceImage,
   analyzeVessSpadeImage,
   backendKind,
+  detectMultispectral5BandChangeWaypoints,
   detectMultispectralChangeWaypoints,
   extractImageD4Embeddings,
   extractImageEmbedding,
@@ -183,5 +185,34 @@ describe('zig-vision Bun FFI', () => {
     } finally {
       bundle.dispose()
     }
+
+    // 5-band NDRE/OSAVI/GNDVI/Thermal change detection + row-aligned stand count & inter-row weeds
+    const n5 = 16 * 16
+    const bG = new Float32Array(n5).fill(0.10)
+    const bR = new Float32Array(n5).fill(0.06)
+    const bRE = new Float32Array(n5).fill(0.22)
+    const bN = new Float32Array(n5).fill(0.72)
+    const cRE = new Float32Array(n5).fill(0.22)
+    const cTh = new Float32Array(n5).fill(22.0)
+    for (let y = 4; y < 8; y++) for (let x = 4; x < 8; x++) { cRE[y * 16 + x] = 0.48; cTh[y * 16 + x] = 26.5 }
+    const wp5 = detectMultispectral5BandChangeWaypoints({
+      baseGreen: bG, baseRed: bR, baseRedEdge: bRE, baseNir: bN,
+      currGreen: bG, currRed: bR, currRedEdge: cRE, currNir: bN, currThermalC: cTh,
+      width: 16, height: 16,
+    })
+    expect(wp5.length).toBe(1)
+
+    const rowImg = makePpm(96, 80, (x, y) => {
+      for (const ry of [16, 40, 64]) {
+        if (Math.abs(y - ry) <= 2 && x >= 8 && x < 88 && ((x - 8) % 16) < 5) return [36, 152, 42]
+      }
+      if (y >= 26 && y < 31 && x >= 30 && x < 38) return [44, 165, 38]
+      return [105, 78, 56]
+    })
+    const stand = analyzeCropStandAndRowWeeds(rowImg, 1.0)
+    expect(stand.rowCount).toBe(3)
+    expect(stand.plantsDetected).toBeGreaterThanOrEqual(12)
+    expect(stand.weedPatchCount).toBe(1)
+    expect(stand.spotSprayGrid8x8.length).toBe(64)
   })
 })

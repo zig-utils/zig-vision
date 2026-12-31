@@ -93,6 +93,19 @@ const symbols = {
     ],
     returns: FFIType.i32,
   },
+  zv_analyze_stand_and_weeds_encoded_v1: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.f32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zv_multispectral_5band_change_v1: {
+    args: [
+      FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr,
+      FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr,
+      FFIType.u32, FFIType.u32, FFIType.f32, FFIType.f32, FFIType.u32, FFIType.f32,
+      FFIType.ptr, FFIType.u64, FFIType.ptr,
+    ],
+    returns: FFIType.i32,
+  },
 } as const
 
 let cachedLib: ReturnType<typeof dlopen<typeof symbols>> | null = null
@@ -804,6 +817,104 @@ export function scanDroneFrameTilesNeural(
       y2: view.getFloat32(off + 12, true),
       score: view.getFloat32(off + 16, true),
       classId: view.getUint32(off + 20, true),
+    })
+  }
+  return out
+}
+
+export interface StandAndWeedVisionResult {
+  rowCount: number
+  plantsDetected: number
+  weedPatchCount: number
+  rowAngleDeg: number
+  estimatedRowSpacingCm: number
+  plantsPerM2: number
+  emergenceUniformityPct: number
+  rowGapPct: number
+  cropCoverPct: number
+  interRowWeedCoverPct: number
+  spotSprayGrid8x8: number[]
+}
+
+export function analyzeCropStandAndRowWeeds(bytes: Uint8Array, gsdCm = 1.0): StandAndWeedVisionResult {
+  const structSize = 44 + 64 * 4 // 300 bytes
+  const buf = new ArrayBuffer(structSize)
+  const view = new DataView(buf)
+  view.setUint32(0, structSize, true)
+  const rc = getLib().symbols.zv_analyze_stand_and_weeds_encoded_v1(ptr(bytes), bytes.length, gsdCm, ptr(new Uint8Array(buf)))
+  if (rc !== 0) throw new Error(`zv_analyze_stand_and_weeds_encoded_v1 failed with status ${rc}`)
+  const grid: number[] = []
+  for (let i = 0; i < 64; i++) grid.push(Number(view.getFloat32(44 + i * 4, true).toFixed(3)))
+  return {
+    rowCount: view.getUint32(4, true),
+    plantsDetected: view.getUint32(8, true),
+    weedPatchCount: view.getUint32(12, true),
+    rowAngleDeg: view.getFloat32(16, true),
+    estimatedRowSpacingCm: view.getFloat32(20, true),
+    plantsPerM2: view.getFloat32(24, true),
+    emergenceUniformityPct: view.getFloat32(28, true),
+    rowGapPct: view.getFloat32(32, true),
+    cropCoverPct: view.getFloat32(36, true),
+    interRowWeedCoverPct: view.getFloat32(40, true),
+    spotSprayGrid8x8: grid,
+  }
+}
+
+export function detectMultispectral5BandChangeWaypoints(input: {
+  baseGreen: Float32Array
+  baseRed: Float32Array
+  baseRedEdge: Float32Array
+  baseNir: Float32Array
+  currGreen: Float32Array
+  currRed: Float32Array
+  currRedEdge: Float32Array
+  currNir: Float32Array
+  currThermalC?: Float32Array | null
+  width: number
+  height: number
+  minDrop?: number
+  minZ?: number
+  minPatchPx?: number
+  weatherMultiplier?: number
+  maxWaypoints?: number
+}): MultispectralMacroWaypoint[] {
+  const maxWp = input.maxWaypoints ?? 16
+  const buf = new ArrayBuffer(maxWp * 28)
+  const count = new BigUint64Array(1)
+  const rc = getLib().symbols.zv_multispectral_5band_change_v1(
+    ptr(input.baseGreen),
+    ptr(input.baseRed),
+    ptr(input.baseRedEdge),
+    ptr(input.baseNir),
+    ptr(input.currGreen),
+    ptr(input.currRed),
+    ptr(input.currRedEdge),
+    ptr(input.currNir),
+    input.currThermalC ? ptr(input.currThermalC) : null,
+    input.width,
+    input.height,
+    input.minDrop ?? 0.12,
+    input.minZ ?? 1.5,
+    input.minPatchPx ?? 4,
+    input.weatherMultiplier ?? 1.0,
+    ptr(new Uint8Array(buf)),
+    maxWp,
+    ptr(count),
+  )
+  if (rc !== 0) throw new Error(`zv_multispectral_5band_change_v1 failed with status ${rc}`)
+  const n = Number(count[0]!)
+  const view = new DataView(buf)
+  const out: MultispectralMacroWaypoint[] = []
+  for (let i = 0; i < n; i++) {
+    const off = i * 28
+    out.push({
+      normX: view.getFloat32(off, true),
+      normY: view.getFloat32(off + 4, true),
+      targetAltitudeM: view.getFloat32(off + 8, true),
+      targetGsdCm: view.getFloat32(off + 12, true),
+      priorityScore: view.getFloat32(off + 16, true),
+      meanDrop: view.getFloat32(off + 20, true),
+      areaPx: view.getUint32(off + 24, true),
     })
   }
   return out

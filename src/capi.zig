@@ -1144,6 +1144,145 @@ export fn zv_extract_saliency_heatmap_v1(
     return .ok;
 }
 
+pub const StandAndWeedOut = extern struct {
+    size: u32,
+    row_count: u32,
+    plants_detected: u32,
+    weed_patch_count: u32,
+    row_angle_deg: f32,
+    estimated_row_spacing_cm: f32,
+    plants_per_m2: f32,
+    emergence_uniformity_pct: f32,
+    row_gap_pct: f32,
+    crop_cover_pct: f32,
+    inter_row_weed_cover_pct: f32,
+    spot_spray_grid_8x8: [64]f32,
+};
+
+/// Analyze an encoded drone frame for row-aligned crop emergence stand count (`plants/m^2`)
+/// and inter-row weed cover % + 8x8 spot-spray prescription grid.
+export fn zv_analyze_stand_and_weeds_encoded_v1(
+    bytes: ?[*]const u8,
+    len: usize,
+    gsd_cm: f32,
+    out: ?*StandAndWeedOut,
+) Status {
+    const bp = bytes orelse return .invalid_argument;
+    const o = out orelse return .invalid_argument;
+    if (len == 0 or o.size < @sizeOf(StandAndWeedOut)) return .invalid_argument;
+    const a = std.heap.c_allocator;
+
+    var rgb = image.decodeRgb(a, bp[0..len]) catch |err| return switch (err) {
+        error.UnsupportedFormat => .unsupported_format,
+        error.OutOfMemory => .out_of_memory,
+        else => .invalid_image,
+    };
+    defer rgb.deinit(a);
+
+    const r = vision.drone.stand_weed.analyzeCropStandAndRowWeeds(a, rgb, gsd_cm) catch return .out_of_memory;
+    o.* = .{
+        .size = @sizeOf(StandAndWeedOut),
+        .row_count = r.row_count,
+        .plants_detected = r.plants_detected,
+        .weed_patch_count = r.weed_patch_count,
+        .row_angle_deg = r.row_angle_deg,
+        .estimated_row_spacing_cm = r.estimated_row_spacing_cm,
+        .plants_per_m2 = r.plants_per_m2,
+        .emergence_uniformity_pct = r.emergence_uniformity_pct,
+        .row_gap_pct = r.row_gap_pct,
+        .crop_cover_pct = r.crop_cover_pct,
+        .inter_row_weed_cover_pct = r.inter_row_weed_cover_pct,
+        .spot_spray_grid_8x8 = r.spot_spray_grid_8x8,
+    };
+    return .ok;
+}
+
+/// Fuse 5-band multispectral (Green, Red, RedEdge, NIR) + optional Thermal CWSI bands
+/// across baseline and current flights to detect pre-visual stress (NDRE + OSAVI + GNDVI + CWSI)
+/// and emit ranked Pass-2 low-altitude macro waypoints.
+export fn zv_multispectral_5band_change_v1(
+    base_green: ?[*]const f32,
+    base_red: ?[*]const f32,
+    base_red_edge: ?[*]const f32,
+    base_nir: ?[*]const f32,
+    curr_green: ?[*]const f32,
+    curr_red: ?[*]const f32,
+    curr_red_edge: ?[*]const f32,
+    curr_nir: ?[*]const f32,
+    curr_thermal_c: ?[*]const f32,
+    width: u32,
+    height: u32,
+    min_drop: f32,
+    min_z: f32,
+    min_patch_px: u32,
+    weather_mult: f32,
+    out_waypoints: ?[*]MacroWaypointOut,
+    out_cap: usize,
+    out_count: ?*usize,
+) Status {
+    const bgp = base_green orelse return .invalid_argument;
+    const brp = base_red orelse return .invalid_argument;
+    const brep = base_red_edge orelse return .invalid_argument;
+    const bnp = base_nir orelse return .invalid_argument;
+    const cgp = curr_green orelse return .invalid_argument;
+    const crp = curr_red orelse return .invalid_argument;
+    const crep = curr_red_edge orelse return .invalid_argument;
+    const cnp = curr_nir orelse return .invalid_argument;
+    const oc = out_count orelse return .invalid_argument;
+    if (width == 0 or height == 0) return .invalid_argument;
+    const n: usize = @as(usize, width) * @as(usize, height);
+    const a = std.heap.c_allocator;
+
+    const mkBand = struct {
+        fn make(p: [*]const f32, w: u32, h: u32, count: usize) image.BandImageF32 {
+            return .{ .width = w, .height = h, .values = @constCast(p[0..count]) };
+        }
+    }.make;
+
+    var base_idx = vision.drone.radiometry.computeFused5BandHealthIndex(
+        a,
+        mkBand(bgp, width, height, n),
+        mkBand(brp, width, height, n),
+        mkBand(brep, width, height, n),
+        mkBand(bnp, width, height, n),
+        null,
+    ) catch return .out_of_memory;
+    defer base_idx.deinit(a);
+
+    const thermal_opt: ?image.BandImageF32 = if (curr_thermal_c) |tp| mkBand(tp, width, height, n) else null;
+    var curr_idx = vision.drone.radiometry.computeFused5BandHealthIndex(
+        a,
+        mkBand(cgp, width, height, n),
+        mkBand(crp, width, height, n),
+        mkBand(crep, width, height, n),
+        mkBand(cnp, width, height, n),
+        thermal_opt,
+    ) catch return .out_of_memory;
+    defer curr_idx.deinit(a);
+
+    const patches = vision.drone.radiometry.detectTemporalAnomalies(a, base_idx, curr_idx, min_drop, min_z, min_patch_px) catch return .out_of_memory;
+    defer a.free(patches);
+    const wps = vision.drone.radiometry.planMacroWaypoints(a, patches, weather_mult, @max(out_cap, 1)) catch return .out_of_memory;
+    defer a.free(wps);
+
+    const written = @min(wps.len, out_cap);
+    if (out_waypoints) |ow| {
+        for (0..written) |i| {
+            ow[i] = .{
+                .norm_x = wps[i].norm_x,
+                .norm_y = wps[i].norm_y,
+                .target_altitude_m = wps[i].target_altitude_m,
+                .target_gsd_cm = wps[i].target_gsd_cm,
+                .priority_score = wps[i].priority_score,
+                .mean_drop = wps[i].mean_drop,
+                .area_px = @intCast(wps[i].area_px),
+            };
+        }
+    }
+    oc.* = written;
+    return .ok;
+}
+
 test "C ABI analyzes encoded PNG plant, soil, VESS, and drone tiles end-to-end" {
     const a = std.testing.allocator;
     try std.testing.expect(zv_version_v1() >= 100);
