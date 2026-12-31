@@ -471,7 +471,7 @@ export fn zv_encoder_load_v1(
         return .invalid_image;
     };
     oh.* = @ptrCast(enc);
-    od.* = enc.embed_dim;
+    od.* = enc.outputDim();
     return .ok;
 }
 
@@ -510,9 +510,10 @@ export fn zv_encoder_extract_encoded_v1(
 
     if (encoder_handle) |h| {
         const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
-        if (emb_cap < enc.embed_dim) return .invalid_argument;
-        enc.extractEmbedding(a, rgb, mask_foreground != 0, oe[0..enc.embed_dim]) catch return .out_of_memory;
-        od.* = enc.embed_dim;
+        const d = enc.outputDim();
+        if (emb_cap < d) return .invalid_argument;
+        enc.extractEmbedding(a, rgb, mask_foreground != 0, oe[0..d]) catch return .out_of_memory;
+        od.* = d;
     } else {
         const d = vision.models.backbone.AGRONOMIC_FEATURE_DIM;
         if (emb_cap < d) return .invalid_argument;
@@ -850,9 +851,10 @@ export fn zv_encoder_extract_tta_v1(
 
     if (encoder_handle) |h| {
         const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
-        if (emb_cap < enc.embed_dim) return .invalid_argument;
-        enc.extractEmbeddingTta(a, rgb, mask_foreground != 0, tta_views, oe[0..enc.embed_dim]) catch return .out_of_memory;
-        od.* = enc.embed_dim;
+        const d = enc.outputDim();
+        if (emb_cap < d) return .invalid_argument;
+        enc.extractEmbeddingTta(a, rgb, mask_foreground != 0, tta_views, oe[0..d]) catch return .out_of_memory;
+        od.* = d;
     } else {
         const d = vision.models.backbone.AGRONOMIC_FEATURE_DIM;
         if (emb_cap < d) return .invalid_argument;
@@ -887,7 +889,7 @@ export fn zv_encoder_extract_d4_batch_v1(
 
     const dim: usize = if (encoder_handle) |h| blk: {
         const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
-        break :blk enc.embed_dim;
+        break :blk enc.outputDim();
     } else vision.models.backbone.AGRONOMIC_FEATURE_DIM;
     if (emb_cap_per_view < dim) return .invalid_argument;
 
@@ -1091,6 +1093,54 @@ export fn zv_train_calibrated_multiview_bundle_v1(
         .holdout_mean_ood = eval.holdout_mean_ood,
         .pseudo_accepted = @intCast(eval.pseudo_accepted),
     };
+    return .ok;
+}
+
+/// Extract a `[grid_size x grid_size]` spatial disease saliency heatmap (`[0..1]`) and
+/// top hotspot bounding box `[x1, y1, x2, y2]` in `[0..1]`.
+export fn zv_extract_saliency_heatmap_v1(
+    encoder_handle: ?*anyopaque,
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    mask_foreground: u8,
+    out_grid_size: ?*usize,
+    out_cells: ?[*]f32,
+    cells_cap: usize,
+    out_hotspot_box: ?[*]f32,
+) Status {
+    const bp = img_bytes orelse return .invalid_argument;
+    const ogs = out_grid_size orelse return .invalid_argument;
+    const oc = out_cells orelse return .invalid_argument;
+    const ohb = out_hotspot_box orelse return .invalid_argument;
+    if (img_len == 0 or cells_cap < 64) return .invalid_argument;
+    const a = std.heap.c_allocator;
+
+    var rgb = image.decodeRgb(a, bp[0..img_len]) catch |err| return switch (err) {
+        error.UnsupportedFormat => .unsupported_format,
+        error.OutOfMemory => .out_of_memory,
+        else => .invalid_image,
+    };
+    defer rgb.deinit(a);
+
+    if (encoder_handle) |h| {
+        const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
+        const grid = @as(usize, enc.input_size) / enc.patch_size;
+        if (cells_cap < grid * grid) return .invalid_argument;
+        const emb = a.alloc(f32, enc.outputDim()) catch return .out_of_memory;
+        defer a.free(emb);
+        var box: [4]f32 = .{ 0, 0, 0, 0 };
+        var gs: usize = grid;
+        enc.extractEmbeddingAndHeatmap(a, rgb, mask_foreground != 0, emb, oc[0 .. grid * grid], &gs, &box) catch return .out_of_memory;
+        ogs.* = gs;
+        @memcpy(ohb[0..4], &box);
+    } else {
+        var cells: [64]f32 = undefined;
+        var box: [4]f32 = .{ 0, 0, 0, 0 };
+        vision.models.backbone.extractAgronomicSaliencyGrid(a, rgb, &cells, &box) catch return .out_of_memory;
+        ogs.* = 8;
+        @memcpy(oc[0..64], &cells);
+        @memcpy(ohb[0..4], &box);
+    }
     return .ok;
 }
 

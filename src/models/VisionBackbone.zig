@@ -202,6 +202,81 @@ pub fn extractAgronomicFeatureEmbeddingTta(
     for (0..AGRONOMIC_FEATURE_DIM) |i| out_emb[i] = acc[i] * inv;
     tensor.ops.l2NormalizeRowsInplace(out_emb[0..AGRONOMIC_FEATURE_DIM], 1, AGRONOMIC_FEATURE_DIM, 1e-12);
 }
+
+/// Compute an `8x8` deterministic spatial stress saliency heatmap (`[0..1]` per cell) and
+/// the tight normalized hotspot bounding box `[x1, y1, x2, y2]` directly from image pixels.
+pub fn extractAgronomicSaliencyGrid(
+    allocator: std.mem.Allocator,
+    img: image.RgbImage,
+    out_cells: *[64]f32,
+    out_hotspot_box: *[4]f32,
+) !void {
+    const grid: usize = 8;
+    var work = if (img.width > 256 or img.height > 256)
+        try image.transform.resizeBilinearRgb(allocator, img, @min(img.width, 256), @min(img.height, 256))
+    else
+        try img.clone(allocator);
+    defer work.deinit(allocator);
+
+    const n = work.pixelCount();
+    const dew = try allocator.alloc(u8, n);
+    defer allocator.free(dew);
+    _ = image.color.detectSpecularDewMask(work.pixels, dew, 90.0, 7.5);
+
+    var cell_stress: [64]f64 = @splat(0.0);
+    var cell_total: [64]f64 = @splat(0.0);
+    for (0..work.height) |y_u| {
+        const gy = @min(grid - 1, (y_u * grid) / @max(@as(usize, work.height), 1));
+        for (0..work.width) |x_u| {
+            const gx = @min(grid - 1, (x_u * grid) / @max(@as(usize, work.width), 1));
+            const i = y_u * @as(usize, work.width) + x_u;
+            const ci = gy * grid + gx;
+            cell_total[ci] += 1.0;
+            if (dew[i] != 0) continue;
+            const r = work.pixels[i * 3 + 0];
+            const g = work.pixels[i * 3 + 1];
+            const b = work.pixels[i * 3 + 2];
+            const exg: i32 = 2 * @as(i32, g) - @as(i32, r) - @as(i32, b);
+            const lab = image.color.rgbU8ToLab(r, g, b);
+            const is_healthy = (exg >= 24 and lab.a < -8.0 and lab.l >= 18.0 and lab.l <= 82.0);
+            if (!is_healthy) {
+                const is_rust = (lab.l >= 24.0 and lab.l <= 66.0 and lab.a >= 14.0 and lab.b >= 20.0);
+                const is_necro = (lab.l >= 10.0 and lab.l <= 42.0 and lab.a >= 3.0 and lab.a <= 22.0 and lab.b >= 8.0 and lab.b <= 28.0);
+                const is_chloro = (lab.l >= 42.0 and lab.l <= 88.0 and lab.b >= 24.0 and lab.a >= -14.0 and lab.a <= 14.0 and g >= b + 20);
+                if (is_rust or is_necro or is_chloro) cell_stress[ci] += 1.0;
+            }
+        }
+    }
+
+    var max_v: f32 = 0.0;
+    for (0..64) |ci| {
+        const frac: f32 = if (cell_total[ci] > 0.0) @floatCast(cell_stress[ci] / cell_total[ci]) else 0.0;
+        out_cells[ci] = frac;
+        if (frac > max_v) max_v = frac;
+    }
+    var x1: f32 = 1.0;
+    var y1: f32 = 1.0;
+    var x2: f32 = 0.0;
+    var y2: f32 = 0.0;
+    if (max_v > 0.02) {
+        for (0..64) |ci| {
+            out_cells[ci] /= max_v;
+            if (out_cells[ci] >= 0.45) {
+                const gx: f32 = @floatFromInt(ci % grid);
+                const gy: f32 = @floatFromInt(ci / grid);
+                x1 = @min(x1, gx / 8.0);
+                y1 = @min(y1, gy / 8.0);
+                x2 = @max(x2, (gx + 1.0) / 8.0);
+                y2 = @max(y2, (gy + 1.0) / 8.0);
+            }
+        }
+    }
+    if (x2 > x1 and y2 > y1) {
+        out_hotspot_box.* = .{ x1, y1, x2, y2 };
+    } else {
+        out_hotspot_box.* = .{ 0, 0, 0, 0 };
+    }
+}
 fn findTensorName(parsed: *const tensor.formats.safetensors.ParsedSafetensors, candidates: []const []const u8) ?[]const u8 {
     for (candidates) |name| {
         if (parsed.hasTensor(name)) return name;
@@ -620,14 +695,25 @@ pub const DinoV2Encoder = struct {
     /// Extract an L2-normalized `[embed_dim]` visual embedding from an `RgbImage`.
     /// Automatically interpolates 2D `pos_embed` via bicubic resampling when `input_size` differs
     /// from the pretrained grid, and appends optional register tokens.
-    pub fn extractEmbedding(
+    /// Official DINOv2 linear/pathology embedding dimension (`[CLS || mean_patch_tokens]` = `2 * embed_dim`).
+    pub fn outputDim(self: *const DinoV2Encoder) usize {
+        return self.embed_dim * 2;
+    }
+
+    /// Extract official DINOv2 `[CLS || mean_patch_tokens]` L2-normalized embedding (`2 * embed_dim`)
+    /// and optionally write a `[grid x grid]` spatial saliency heatmap + top hotspot bounding box `[x1, y1, x2, y2]`.
+    pub fn extractEmbeddingAndHeatmap(
         self: *const DinoV2Encoder,
         allocator: std.mem.Allocator,
         img: image.RgbImage,
         mask_foreground: bool,
         out_emb: []f32,
+        out_heatmap: ?[]f32,
+        out_grid_size: ?*usize,
+        out_hotspot_box: ?*[4]f32,
     ) !void {
-        if (out_emb.len < self.embed_dim) return error.InvalidArgument;
+        const out_d = self.outputDim();
+        if (out_emb.len < out_d) return error.InvalidArgument;
         var resized = try image.transform.resizeBilinearRgb(allocator, img, self.input_size, self.input_size);
         defer resized.deinit(allocator);
 
@@ -670,7 +756,7 @@ pub const DinoV2Encoder = struct {
             self.patch_size,
             .{ .stride_h = self.patch_size, .stride_w = self.patch_size },
             patch_out,
-            1,
+            2,
         );
 
         // Assemble [1 + num_registers + n_patches, D] tokens
@@ -678,15 +764,11 @@ pub const DinoV2Encoder = struct {
         const tokens = try allocator.alloc(f32, n_tokens * self.embed_dim);
         defer allocator.free(tokens);
 
-        // CLS token + CLS pos_embed
         for (0..self.embed_dim) |d| tokens[d] = self.cls_token[d] + self.pos_embed[d];
-
-        // Optional DINOv2 register tokens (placed right after CLS, zero pos_embed)
         if (self.register_tokens) |regs| {
             @memcpy(tokens[self.embed_dim .. (1 + self.num_registers) * self.embed_dim], regs);
         }
 
-        // Spatial patches + (optionally bicubic-interpolated) 2D pos_embed
         const patch_tok_off = 1 + self.num_registers;
         if (grid == self.pos_grid_size) {
             for (0..n_patches) |p| {
@@ -696,7 +778,6 @@ pub const DinoV2Encoder = struct {
                 }
             }
         } else {
-            // Transpose [src_n, D] -> [D, H_src, W_src], bicubic resize -> [D, grid, grid]
             const src_n = self.pos_grid_size * self.pos_grid_size;
             const src_chw = try allocator.alloc(f32, self.embed_dim * src_n);
             defer allocator.free(src_chw);
@@ -720,14 +801,75 @@ pub const DinoV2Encoder = struct {
             try blk.forwardInplace(allocator, tokens, n_tokens);
         }
 
-        const norm_cls = try allocator.alloc(f32, self.embed_dim);
-        defer allocator.free(norm_cls);
-        tensor.ops.layerNorm(tokens[0..self.embed_dim], self.norm_gamma, self.norm_beta, norm_cls, 1, self.embed_dim, 1e-6);
-        tensor.ops.l2NormalizeRowsInplace(norm_cls, 1, self.embed_dim, 1e-12);
-        @memcpy(out_emb[0..self.embed_dim], norm_cls);
+        // Apply final LayerNorm across ALL tokens (`CLS` + spatial patches)
+        const normed = try allocator.alloc(f32, n_tokens * self.embed_dim);
+        defer allocator.free(normed);
+        tensor.ops.layerNorm(tokens, self.norm_gamma, self.norm_beta, normed, n_tokens, self.embed_dim, 1e-6);
+
+        // First half: normalized CLS token
+        const d = self.embed_dim;
+        @memcpy(out_emb[0..d], normed[0..d]);
+        tensor.ops.l2NormalizeRowsInplace(out_emb[0..d], 1, d, 1e-12);
+
+        // Second half: mean of all spatial patch tokens (official DINOv2 linear-eval representation)
+        const patch_mean = out_emb[d .. 2 * d];
+        @memset(patch_mean, 0.0);
+        const inv_np: f32 = 1.0 / @as(f32, @floatFromInt(@max(n_patches, 1)));
+        for (0..n_patches) |p| {
+            const ptok = normed[(patch_tok_off + p) * d ..][0..d];
+            for (0..d) |i| patch_mean[i] += ptok[i] * inv_np;
+        }
+        tensor.ops.l2NormalizeRowsInplace(patch_mean, 1, d, 1e-12);
+
+        // Optional spatial saliency heatmap: each patch's cosine divergence from mean patch (highlights localized lesions!)
+        if (out_heatmap) |hm| {
+            if (hm.len >= n_patches) {
+                var max_div: f32 = 1e-6;
+                for (0..n_patches) |p| {
+                    const ptok = normed[(patch_tok_off + p) * d ..][0..d];
+                    const sim = tensor.autograd.cosineSimilarity(ptok, patch_mean);
+                    const div = @max(0.0, 1.0 - sim);
+                    hm[p] = div;
+                    if (div > max_div) max_div = div;
+                }
+                var x1: f32 = 1.0;
+                var y1: f32 = 1.0;
+                var x2: f32 = 0.0;
+                var y2: f32 = 0.0;
+                const gf: f32 = @floatFromInt(grid);
+                for (0..n_patches) |p| {
+                    hm[p] /= max_div;
+                    if (hm[p] >= 0.65) {
+                        const gx: f32 = @floatFromInt(p % grid);
+                        const gy: f32 = @floatFromInt(p / grid);
+                        x1 = @min(x1, gx / gf);
+                        y1 = @min(y1, gy / gf);
+                        x2 = @max(x2, (gx + 1.0) / gf);
+                        y2 = @max(y2, (gy + 1.0) / gf);
+                    }
+                }
+                if (out_grid_size) |ogs| ogs.* = grid;
+                if (out_hotspot_box) |ohb| {
+                    ohb.* = if (x2 > x1 and y2 > y1) .{ x1, y1, x2, y2 } else .{ 0, 0, 0, 0 };
+                }
+            }
+        }
+
+        // Re-normalize full concatenated `[2 * D]` embedding to unit sphere
+        tensor.ops.l2NormalizeRowsInplace(out_emb[0 .. 2 * d], 1, 2 * d, 1e-12);
     }
 
-    /// 1-way or 4-way D4 Test-Time Augmentation (TTA) embedding extraction.
+    pub fn extractEmbedding(
+        self: *const DinoV2Encoder,
+        allocator: std.mem.Allocator,
+        img: image.RgbImage,
+        mask_foreground: bool,
+        out_emb: []f32,
+    ) !void {
+        return self.extractEmbeddingAndHeatmap(allocator, img, mask_foreground, out_emb, null, null, null);
+    }
+
+    /// 1-way or 4-way D4 Test-Time Augmentation (TTA) embedding extraction (`2 * embed_dim`).
     pub fn extractEmbeddingTta(
         self: *const DinoV2Encoder,
         allocator: std.mem.Allocator,
@@ -737,7 +879,7 @@ pub const DinoV2Encoder = struct {
         out_emb: []f32,
     ) !void {
         if (tta_views <= 1) return self.extractEmbedding(allocator, img, mask_foreground, out_emb);
-        const d = self.embed_dim;
+        const d = self.outputDim();
         if (out_emb.len < d) return error.InvalidArgument;
         const acc = try allocator.alloc(f32, d);
         defer allocator.free(acc);
@@ -769,6 +911,8 @@ pub const ConvNeXtEncoder = struct {
     stem_bias: []f32,
     stem_ln_g: []f32,
     stem_ln_b: []f32,
+    head_norm_g: []f32,
+    head_norm_b: []f32,
     stages: []ConvNeXtStage,
 
     pub fn initRandomPyramid(
@@ -808,13 +952,20 @@ pub const ConvNeXtEncoder = struct {
             }
             stages[s] = .{ .channels = stage_dims[s], .downsample = ds, .blocks = blks };
         }
+        const out_c = stage_dims[stage_dims.len - 1];
+        const hng = try allocator.alloc(f32, out_c);
+        @memset(hng, 1.0);
+        const hnb = try allocator.alloc(f32, out_c);
+        @memset(hnb, 0.0);
         return .{
             .input_size = input_size,
-            .out_channels = stage_dims[stage_dims.len - 1],
+            .out_channels = out_c,
             .stem_weight = sw,
             .stem_bias = sb,
             .stem_ln_g = lg,
             .stem_ln_b = lb,
+            .head_norm_g = hng,
+            .head_norm_b = hnb,
             .stages = stages,
         };
     }
@@ -828,6 +979,8 @@ pub const ConvNeXtEncoder = struct {
         allocator.free(self.stem_bias);
         allocator.free(self.stem_ln_g);
         allocator.free(self.stem_ln_b);
+        allocator.free(self.head_norm_g);
+        allocator.free(self.head_norm_b);
         for (self.stages) |*st| {
             if (st.downsample) |*ds| ds.deinit(allocator);
             for (st.blocks) |*b| b.deinit(allocator);
@@ -852,7 +1005,7 @@ pub const ConvNeXtEncoder = struct {
         var cur = try allocator.alloc(f32, cur_c * gh * gw);
         defer allocator.free(cur);
 
-        try tensor.conv2d.conv2d(allocator, chw, 3, sz, sz, &self.stem_weight, self.stem_bias, 4, 4, .{ .stride_h = 4, .stride_w = 4 }, cur, 1);
+        try tensor.conv2d.conv2d(allocator, chw, 3, sz, sz, &self.stem_weight, self.stem_bias, 4, 4, .{ .stride_h = 4, .stride_w = 4 }, cur, 2);
         tensor.conv2d.layerNorm2dInplace(cur, cur_c, gh * gw, self.stem_ln_g, self.stem_ln_b, 1e-6);
 
         for (self.stages) |*st| {
@@ -875,7 +1028,10 @@ pub const ConvNeXtEncoder = struct {
             }
         }
 
-        tensor.conv2d.globalAvgPool2d(cur, cur_c, gh, gw, out_emb[0..cur_c]);
+        const gap = try allocator.alloc(f32, cur_c);
+        defer allocator.free(gap);
+        tensor.conv2d.globalAvgPool2d(cur, cur_c, gh, gw, gap);
+        tensor.ops.layerNorm(gap, self.head_norm_g, self.head_norm_b, out_emb[0..cur_c], 1, cur_c, 1e-6);
         tensor.ops.l2NormalizeRowsInplace(out_emb[0..cur_c], 1, cur_c, 1e-12);
     }
 
@@ -982,6 +1138,8 @@ pub const ConvNeXtEncoder = struct {
                 try pushF32(allocator, &list, &owned_shapes, fk[8], &.{blk.channels}, blk.layer_scale);
             }
         }
+        try pushF32(allocator, &list, &owned_shapes, "head.norm.weight", &.{self.out_channels}, self.head_norm_g);
+        try pushF32(allocator, &list, &owned_shapes, "head.norm.bias", &.{self.out_channels}, self.head_norm_b);
         const meta = [_]st.MetaKV{.{ .key = "arch", .value = "convnext" }};
         return st.writeToBytes(allocator, list.items, &meta);
     }
@@ -1089,13 +1247,26 @@ pub const ConvNeXtEncoder = struct {
         }
         if (stage_list.items.len == 0) return error.InvalidModel;
         const stages = try stage_list.toOwnedSlice(allocator);
+        const out_c = stages[stages.len - 1].channels;
+        const head_norm_g = try allocator.alloc(f32, out_c);
+        errdefer allocator.free(head_norm_g);
+        if (parsed.hasTensor("head.norm.weight")) {
+            _ = try parsed.readIntoF32("head.norm.weight", head_norm_g);
+        } else @memset(head_norm_g, 1.0);
+        const head_norm_b = try allocator.alloc(f32, out_c);
+        errdefer allocator.free(head_norm_b);
+        if (parsed.hasTensor("head.norm.bias")) {
+            _ = try parsed.readIntoF32("head.norm.bias", head_norm_b);
+        } else @memset(head_norm_b, 0.0);
         return .{
             .input_size = input_size,
-            .out_channels = stages[stages.len - 1].channels,
+            .out_channels = out_c,
             .stem_weight = stem_weight,
             .stem_bias = stem_bias,
             .stem_ln_g = stem_ln_g,
             .stem_ln_b = stem_ln_b,
+            .head_norm_g = head_norm_g,
+            .head_norm_b = head_norm_b,
             .stages = stages,
         };
     }
@@ -1125,8 +1296,13 @@ test "DinoV2Encoder .safetensors round-trip with registers + bicubic pos_embed +
     var reloaded = try DinoV2Encoder.loadSafetensorsBytes(a, st_bytes, 24, 4);
     defer reloaded.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), reloaded.num_registers);
-    var d_emb: [16]f32 = undefined;
-    try reloaded.extractEmbedding(a, leaf, true, &d_emb);
+    try std.testing.expectEqual(@as(usize, 32), reloaded.outputDim());
+    var d_emb: [32]f32 = undefined;
+    var hm: [9]f32 = undefined;
+    var gs: usize = 0;
+    var hb: [4]f32 = undefined;
+    try reloaded.extractEmbeddingAndHeatmap(a, leaf, true, &d_emb, &hm, &gs, &hb);
+    try std.testing.expectEqual(@as(usize, 3), gs);
     var norm_sq: f32 = 0.0;
     for (d_emb) |v| norm_sq += v * v;
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), norm_sq, 1e-4);

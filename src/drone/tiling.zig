@@ -92,7 +92,7 @@ pub fn scanDroneFrameTilesWithBundle(
         var neural_stress_prob: f32 = -1.0;
         var neural_class_id: u32 = 1;
         if (bundle) |b| {
-            const emb_dim = if (encoder) |enc| enc.embed_dim else VisionBackbone.AGRONOMIC_FEATURE_DIM;
+            const emb_dim = if (encoder) |enc| enc.outputDim() else VisionBackbone.AGRONOMIC_FEATURE_DIM;
             if (b.head.in_dim == emb_dim) {
                 const emb = try allocator.alloc(f32, emb_dim);
                 defer allocator.free(emb);

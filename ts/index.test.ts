@@ -7,6 +7,7 @@ import {
   detectMultispectralChangeWaypoints,
   extractImageD4Embeddings,
   extractImageEmbedding,
+  extractSaliencyHeatmap,
   loadBundleHandle,
   scanDroneFrameTiles,
   scanDroneFrameTilesNeural,
@@ -123,6 +124,12 @@ describe('zig-vision Bun FFI', () => {
     const d4 = extractImageD4Embeddings(rustImg, true)
     expect(d4.length).toBe(4)
     expect(d4[0]!.length).toBe(32)
+
+    const heatmap = extractSaliencyHeatmap(rustImg, true, null)
+    expect(heatmap.gridSize).toBe(8)
+    expect(heatmap.cells.length).toBe(64)
+    expect(heatmap.hotspotBox[2]).toBeGreaterThan(heatmap.hotspotBox[0])
+    expect(heatmap.hotspotBox[3]).toBeGreaterThan(heatmap.hotspotBox[1])
 
     const allEmbs = new Float32Array(10 * 32)
     ;[eH, eR, eC, eH, eR, eC, eH, eR, eC, eR].forEach((e, i) => allEmbs.set(e, i * 32))

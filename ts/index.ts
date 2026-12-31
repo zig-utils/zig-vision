@@ -66,6 +66,7 @@ const symbols = {
   zv_encoder_extract_encoded_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   zv_encoder_extract_tta_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.u8, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   zv_encoder_extract_d4_batch_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  zv_extract_saliency_heatmap_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
   zv_convnext_load_v1: { args: [FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   zv_convnext_free_v1: { args: [FFIType.ptr], returns: FFIType.void },
   zv_convnext_extract_tta_v1: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
@@ -503,6 +504,40 @@ export function extractImageD4Embeddings(imgBytes: Uint8Array, maskForeground = 
   if (rc !== 0) throw new Error(`zv_encoder_extract_d4_batch_v1 failed with status ${rc}`)
   const d = Number(dimOut[0]!)
   return [0, 1, 2, 3].map(v => out.slice(v * d, (v + 1) * d))
+}
+
+export interface SpatialSaliencyHeatmap {
+  gridSize: number
+  cells: number[]
+  hotspotBox: [number, number, number, number]
+}
+
+export function extractSaliencyHeatmap(
+  imgBytes: Uint8Array,
+  maskForeground = true,
+  encoder: CachedEncoderHandle | null = null,
+): SpatialSaliencyHeatmap {
+  const cap = 2048 // up to 45x45 ViT patch grids (e.g. 518/14 = 37 -> 1369 cells)
+  const cells = new Float32Array(cap)
+  const gridOut = new BigUint64Array(1)
+  const box = new Float32Array(4)
+  const rc = getLib().symbols.zv_extract_saliency_heatmap_v1(
+    encoder ? encoder.handle : null,
+    ptr(imgBytes),
+    imgBytes.length,
+    maskForeground ? 1 : 0,
+    ptr(gridOut),
+    ptr(cells),
+    cap,
+    ptr(box),
+  )
+  if (rc !== 0) throw new Error(`zv_extract_saliency_heatmap_v1 failed with status ${rc}`)
+  const g = Number(gridOut[0]!)
+  return {
+    gridSize: g,
+    cells: Array.from(cells.subarray(0, g * g), v => Number(v.toFixed(3))),
+    hotspotBox: [Number(box[0]!.toFixed(4)), Number(box[1]!.toFixed(4)), Number(box[2]!.toFixed(4)), Number(box[3]!.toFixed(4))],
+  }
 }
 
 export class CachedConvNeXtHandle {

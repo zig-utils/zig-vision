@@ -127,6 +127,7 @@ void zv_encoder_free_v1(void *handle);
 zv_status_t zv_encoder_extract_encoded_v1(void *encoder_handle, const uint8_t *img_bytes, size_t img_len, uint8_t mask_foreground, float *out_emb, size_t emb_cap, size_t *out_dim);
 zv_status_t zv_encoder_extract_tta_v1(void *encoder_handle, const uint8_t *img_bytes, size_t img_len, uint8_t mask_foreground, uint8_t tta_views, float *out_emb, size_t emb_cap, size_t *out_dim);
 zv_status_t zv_encoder_extract_d4_batch_v1(void *encoder_handle, const uint8_t *img_bytes, size_t img_len, uint8_t mask_foreground, float *out_embs, size_t emb_cap_per_view, size_t *out_dim);
+zv_status_t zv_extract_saliency_heatmap_v1(void *encoder_handle, const uint8_t *img_bytes, size_t img_len, uint8_t mask_foreground, size_t *out_grid_size, float *out_cells, size_t cells_cap, float *out_hotspot_box);
 zv_status_t zv_convnext_load_v1(const uint8_t *safetensors_bytes, size_t len, uint32_t input_size, void **out_handle, size_t *out_embed_dim);
 void zv_convnext_free_v1(void *handle);
 zv_status_t zv_convnext_extract_tta_v1(void *handle, const uint8_t *img_bytes, size_t img_len, uint8_t tta_views, float *out_emb, size_t emb_cap, size_t *out_dim);
