@@ -442,7 +442,7 @@ export function backendKind(): ComputeBackendName {
 }
 
 export class CachedEncoderHandle {
-  constructor(public readonly handle: number, public readonly embedDim: number) {}
+  constructor(public readonly handle: bigint, public readonly embedDim: number) {}
   extract(imgBytes: Uint8Array, maskForeground = true): Float32Array {
     return extractImageEmbedding(imgBytes, maskForeground, this)
   }
@@ -456,7 +456,7 @@ export function loadEncoderHandle(safetensorsBytes: Uint8Array, inputSizeOverrid
   const dimOut = new BigUint64Array(1)
   const rc = getLib().symbols.zv_encoder_load_v1(ptr(safetensorsBytes), safetensorsBytes.length, inputSizeOverride, numHeads, ptr(handleOut), ptr(dimOut))
   if (rc !== 0) throw new Error(`zv_encoder_load_v1 failed with status ${rc}`)
-  return new CachedEncoderHandle(Number(handleOut[0]!), Number(dimOut[0]!))
+  return new CachedEncoderHandle(handleOut[0]!, Number(dimOut[0]!))
 }
 
 export function extractImageEmbedding(imgBytes: Uint8Array, maskForeground = true, encoder: CachedEncoderHandle | null = null, ttaViews = 1): Float32Array {
@@ -506,7 +506,7 @@ export function extractImageD4Embeddings(imgBytes: Uint8Array, maskForeground = 
 }
 
 export class CachedConvNeXtHandle {
-  constructor(public readonly handle: number, public readonly embedDim: number) {}
+  constructor(public readonly handle: bigint, public readonly embedDim: number) {}
   extract(imgBytes: Uint8Array, ttaViews = 1): Float32Array {
     const out = new Float32Array(this.embedDim)
     const dimOut = new BigUint64Array(1)
@@ -524,7 +524,7 @@ export function loadConvNeXtHandle(safetensorsBytes: Uint8Array, inputSize = 224
   const dimOut = new BigUint64Array(1)
   const rc = getLib().symbols.zv_convnext_load_v1(ptr(safetensorsBytes), safetensorsBytes.length, inputSize, ptr(handleOut), ptr(dimOut))
   if (rc !== 0) throw new Error(`zv_convnext_load_v1 failed with status ${rc}`)
-  return new CachedConvNeXtHandle(Number(handleOut[0]!), Number(dimOut[0]!))
+  return new CachedConvNeXtHandle(handleOut[0]!, Number(dimOut[0]!))
 }
 
 export interface BundleMultiViewPrediction {
@@ -537,7 +537,7 @@ export interface BundleMultiViewPrediction {
 
 export class CachedBundleHandle {
   constructor(
-    public readonly handle: number,
+    public readonly handle: bigint,
     public readonly inDim: number,
     public readonly numClasses: number,
     public readonly temperature: number,
@@ -586,7 +586,7 @@ export function loadBundleHandle(safetensorsBytes: Uint8Array): CachedBundleHand
   const tempOut = new Float32Array(1)
   const rc = getLib().symbols.zv_bundle_load_v1(ptr(safetensorsBytes), safetensorsBytes.length, ptr(handleOut), ptr(dimOut), ptr(ncOut), ptr(tempOut))
   if (rc !== 0) throw new Error(`zv_bundle_load_v1 failed with status ${rc}`)
-  const handle = Number(handleOut[0]!)
+  const handle = handleOut[0]!
   const nc = Number(ncOut[0]!)
   const threshBuf = new Float32Array(Math.max(nc, 1))
   const threshLen = new BigUint64Array(1)
