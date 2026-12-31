@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.1 (2026-12-31)
+
+[Compare changes](https://github.com/zig-utils/zig-vision/compare/v0.3.0...v0.3.1)
+
+### Bug Fixes
+
+- **saliency**: preserve interior leaf lesions and fuse DINOv2 CLS-patch with agronomic saliency ([`c99900f`](https://github.com/zig-utils/zig-vision/commit/c99900fa49f06180d05665e46bfb2b9acb15d786)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.3.0 (2026-12-31)
 
 [Compare changes](https://github.com/zig-utils/zig-vision/compare/v0.2.0...v0.3.0)

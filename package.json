@@ -1,6 +1,6 @@
 {
   "name": "zig-vision",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Pure-Zig agricultural & automated drone vision runtime (DINOv2/ConvNeXt .safetensors, tiled drone scan, multispectral NDVI, plant/soil/VESS, calibrated multi-view training, C99 ABI, Bun FFI)",
   "license": "MIT",
   "repository": {
