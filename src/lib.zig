@@ -13,6 +13,7 @@ pub const drone = struct {
     pub const radiometry = @import("drone/radiometry.zig");
     pub const tiling = @import("drone/tiling.zig");
     pub const edge_imx500 = @import("drone/edge_imx500.zig");
+    pub const stand_weed = @import("drone/stand_weed.zig");
 };
 
 pub const models = struct {

@@ -53,6 +53,139 @@ pub fn computeNdviBand(
     return out;
 }
 
+/// Compute NDRE `(NIR - RedEdge) / (NIR + RedEdge)` — detects early chlorophyll loss & fungal
+/// infection in dense canopies (BBCH 37-69) 3-7 days before visible yellowing or NDVI saturation.
+pub fn computeNdreBand(
+    allocator: std.mem.Allocator,
+    red_edge: image.BandImageF32,
+    nir: image.BandImageF32,
+) !image.BandImageF32 {
+    if (red_edge.width != nir.width or red_edge.height != nir.height) return error.InvalidArgument;
+    var out = try image.BandImageF32.init(allocator, red_edge.width, red_edge.height);
+    out.geo_transform = red_edge.geo_transform;
+    out.epsg = red_edge.epsg;
+    for (0..red_edge.values.len) |i| {
+        out.values[i] = normalizedDiff(nir.values[i], red_edge.values[i]);
+    }
+    return out;
+}
+
+/// Compute OSAVI `1.16 * (NIR - Red) / (NIR + Red + 0.16)` — eliminates bare-soil reflectance
+/// bias in sparse early-season canopies (BBCH 10-25).
+pub fn computeOsaviBand(
+    allocator: std.mem.Allocator,
+    red: image.BandImageF32,
+    nir: image.BandImageF32,
+) !image.BandImageF32 {
+    if (red.width != nir.width or red.height != nir.height) return error.InvalidArgument;
+    var out = try image.BandImageF32.init(allocator, red.width, red.height);
+    out.geo_transform = red.geo_transform;
+    out.epsg = red.epsg;
+    for (0..red.values.len) |i| {
+        const r = red.values[i];
+        const n = nir.values[i];
+        if (math.isNan(r) or math.isNan(n)) {
+            out.values[i] = math.nan(f32);
+        } else {
+            const den = n + r + 0.16;
+            out.values[i] = if (@abs(den) <= 1e-6) math.nan(f32) else std.math.clamp(1.16 * (n - r) / den, -1.0, 1.0);
+        }
+    }
+    return out;
+}
+
+/// Compute GNDVI `(NIR - Green) / (NIR + Green)` for mid-canopy nitrogen & chlorophyll status.
+pub fn computeGndviBand(
+    allocator: std.mem.Allocator,
+    green: image.BandImageF32,
+    nir: image.BandImageF32,
+) !image.BandImageF32 {
+    if (green.width != nir.width or green.height != nir.height) return error.InvalidArgument;
+    var out = try image.BandImageF32.init(allocator, green.width, green.height);
+    out.geo_transform = green.geo_transform;
+    out.epsg = green.epsg;
+    for (0..green.values.len) |i| {
+        out.values[i] = normalizedDiff(nir.values[i], green.values[i]);
+    }
+    return out;
+}
+
+/// Compute normalized Thermal CWSI canopy heat-stress anomaly in `[0..1]` using 10th/90th percentile
+/// cool/warm canopy reference temperatures (`(T - T_p10) / max(T_p90 - T_p10, 2.0 C)`).
+pub fn computeThermalCwsiAnomalyBand(
+    allocator: std.mem.Allocator,
+    thermal_c: image.BandImageF32,
+) !image.BandImageF32 {
+    var out = try image.BandImageF32.init(allocator, thermal_c.width, thermal_c.height);
+    out.geo_transform = thermal_c.geo_transform;
+    out.epsg = thermal_c.epsg;
+
+    const valid = try allocator.alloc(f32, thermal_c.values.len);
+    defer allocator.free(valid);
+    var vn: usize = 0;
+    for (thermal_c.values) |v| {
+        if (math.isFinite(v)) {
+            valid[vn] = v;
+            vn += 1;
+        }
+    }
+    if (vn < 4) {
+        @memset(out.values, 0.0);
+        return out;
+    }
+    std.mem.sort(f32, valid[0..vn], {}, std.sort.asc(f32));
+    const t_cool = valid[(vn * 10) / 100];
+    const t_warm = valid[(vn * 90) / 100];
+    const span = @max(t_warm - t_cool, 2.0);
+    for (0..thermal_c.values.len) |i| {
+        const v = thermal_c.values[i];
+        out.values[i] = if (math.isFinite(v)) std.math.clamp((v - t_cool) / span, 0.0, 1.0) else math.nan(f32);
+    }
+    return out;
+}
+
+/// Fuse 5-band multispectral + optional thermal reflectance into a single composite canopy vigor index
+/// (`0.45 * NDRE + 0.35 * OSAVI + 0.20 * GNDVI - 0.25 * CWSI_anomaly`).
+/// Captures dense-canopy pre-visual fungal stress (NDRE), early-season sparse canopy stress (OSAVI),
+/// nitrogen deficiency (GNDVI), and stomatal closure / root-rot heating (Thermal CWSI) in one raster.
+pub fn computeFused5BandHealthIndex(
+    allocator: std.mem.Allocator,
+    green: image.BandImageF32,
+    red: image.BandImageF32,
+    red_edge: image.BandImageF32,
+    nir: image.BandImageF32,
+    thermal_c: ?image.BandImageF32,
+) !image.BandImageF32 {
+    var ndre = try computeNdreBand(allocator, red_edge, nir);
+    defer ndre.deinit(allocator);
+    var osavi = try computeOsaviBand(allocator, red, nir);
+    defer osavi.deinit(allocator);
+    var gndvi = try computeGndviBand(allocator, green, nir);
+    defer gndvi.deinit(allocator);
+    var cwsi_opt: ?image.BandImageF32 = if (thermal_c) |tc| try computeThermalCwsiAnomalyBand(allocator, tc) else null;
+    defer if (cwsi_opt) |*c| c.deinit(allocator);
+
+    var out = try image.BandImageF32.init(allocator, nir.width, nir.height);
+    out.geo_transform = nir.geo_transform;
+    out.epsg = nir.epsg;
+    for (0..nir.values.len) |i| {
+        const a = ndre.values[i];
+        const b = osavi.values[i];
+        const c = gndvi.values[i];
+        if (math.isNan(a) or math.isNan(b) or math.isNan(c)) {
+            out.values[i] = math.nan(f32);
+            continue;
+        }
+        var score = 0.45 * a + 0.35 * b + 0.20 * c;
+        if (cwsi_opt) |cwsi| {
+            const tv = cwsi.values[i];
+            if (math.isFinite(tv)) score -= 0.25 * tv;
+        }
+        out.values[i] = std.math.clamp(score, -1.0, 1.0);
+    }
+    return out;
+}
+
 pub const AnomalyPatch = struct {
     x1: u32,
     y1: u32,
@@ -222,4 +355,33 @@ test "computeNdviBand, temporal change detection, and coarse-to-fine Pass 2 wayp
     try std.testing.expectEqual(@as(usize, 2), wps.len);
     try std.testing.expect(wps[0].priority_score > wps[1].priority_score);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), wps[0].target_gsd_cm, 1e-4);
+
+    // 5-band NDRE + OSAVI + GNDVI + Thermal CWSI fused anomaly test
+    var b_g = try image.BandImageF32.initFill(a, 16, 16, 0.10);
+    defer b_g.deinit(a);
+    var b_r = try image.BandImageF32.initFill(a, 16, 16, 0.06);
+    defer b_r.deinit(a);
+    var b_re = try image.BandImageF32.initFill(a, 16, 16, 0.22);
+    defer b_re.deinit(a);
+    var b_nir = try image.BandImageF32.initFill(a, 16, 16, 0.72);
+    defer b_nir.deinit(a);
+    var c_re = try image.BandImageF32.initFill(a, 16, 16, 0.22);
+    defer c_re.deinit(a);
+    var c_th = try image.BandImageF32.initFill(a, 16, 16, 22.0);
+    defer c_th.deinit(a);
+    // Inject pre-visual fungal stress (RedEdge rises + canopy heats by +4 C while Red barely changes)
+    for (4..8) |y| {
+        for (5..9) |x| {
+            c_re.set(@intCast(x), @intCast(y), 0.48);
+            c_th.set(@intCast(x), @intCast(y), 26.5);
+        }
+    }
+    var idx_base = try computeFused5BandHealthIndex(a, b_g, b_r, b_re, b_nir, null);
+    defer idx_base.deinit(a);
+    var idx_curr = try computeFused5BandHealthIndex(a, b_g, b_r, c_re, b_nir, c_th);
+    defer idx_curr.deinit(a);
+    const p5 = try detectTemporalAnomalies(a, idx_base, idx_curr, 0.12, 1.5, 4);
+    defer a.free(p5);
+    try std.testing.expectEqual(@as(usize, 1), p5.len);
+    try std.testing.expectEqual(@as(usize, 16), p5[0].area_px);
 }
