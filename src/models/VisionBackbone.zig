@@ -717,6 +717,13 @@ pub const DinoV2Encoder = struct {
         var resized = try image.transform.resizeBilinearRgb(allocator, img, self.input_size, self.input_size);
         defer resized.deinit(allocator);
 
+        const sz: usize = self.input_size;
+        const grid = sz / self.patch_size;
+        const n_patches = grid * grid;
+        const patch_fg = try allocator.alloc(f32, n_patches);
+        defer allocator.free(patch_fg);
+        @memset(patch_fg, 1.0);
+
         if (mask_foreground) {
             const fg = try image.cv.segmentForegroundPlantMask(allocator, resized, 16);
             defer allocator.free(fg);
@@ -725,6 +732,20 @@ pub const DinoV2Encoder = struct {
                 fg_px += 1;
             };
             if (fg_px * 20 >= fg.len) {
+                const ps = self.patch_size;
+                const inv_patch_area: f32 = 1.0 / @as(f32, @floatFromInt(ps * ps));
+                for (0..grid) |py| {
+                    for (0..grid) |px| {
+                        var cnt: usize = 0;
+                        for (0..ps) |dy| {
+                            const row_off = (py * ps + dy) * sz + px * ps;
+                            for (0..ps) |dx| {
+                                if (fg[row_off + dx] != 0) cnt += 1;
+                            }
+                        }
+                        patch_fg[py * grid + px] = @as(f32, @floatFromInt(cnt)) * inv_patch_area;
+                    }
+                }
                 for (fg, 0..) |m, i| {
                     if (m == 0) {
                         resized.pixels[i * 3 + 0] = 124;
@@ -735,13 +756,10 @@ pub const DinoV2Encoder = struct {
             }
         }
 
-        const sz: usize = self.input_size;
         const chw = try allocator.alloc(f32, 3 * sz * sz);
         defer allocator.free(chw);
         tensor.vision.rgbU8ToChwF32(resized.pixels, sz, sz, IMAGENET_MEAN, IMAGENET_STD, chw);
 
-        const grid = sz / self.patch_size;
-        const n_patches = grid * grid;
         const patch_out = try allocator.alloc(f32, self.embed_dim * n_patches);
         defer allocator.free(patch_out);
         try tensor.conv2d.conv2d(
@@ -811,47 +829,131 @@ pub const DinoV2Encoder = struct {
         @memcpy(out_emb[0..d], normed[0..d]);
         tensor.ops.l2NormalizeRowsInplace(out_emb[0..d], 1, d, 1e-12);
 
-        // Second half: mean of all spatial patch tokens (official DINOv2 linear-eval representation)
+        // Second half: foreground-weighted mean of spatial patch tokens (official DINOv2 representation)
         const patch_mean = out_emb[d .. 2 * d];
         @memset(patch_mean, 0.0);
-        const inv_np: f32 = 1.0 / @as(f32, @floatFromInt(@max(n_patches, 1)));
+        var fg_weight_sum: f32 = 0.0;
         for (0..n_patches) |p| {
+            const w_fg: f32 = if (patch_fg[p] >= 0.25) patch_fg[p] else 0.0;
+            if (w_fg <= 0.0) continue;
+            fg_weight_sum += w_fg;
             const ptok = normed[(patch_tok_off + p) * d ..][0..d];
-            for (0..d) |i| patch_mean[i] += ptok[i] * inv_np;
+            for (0..d) |i| patch_mean[i] += ptok[i] * w_fg;
+        }
+        if (fg_weight_sum > 1e-4) {
+            const inv_w = 1.0 / fg_weight_sum;
+            for (0..d) |i| patch_mean[i] *= inv_w;
+        } else {
+            const inv_np: f32 = 1.0 / @as(f32, @floatFromInt(@max(n_patches, 1)));
+            for (0..n_patches) |p| {
+                const ptok = normed[(patch_tok_off + p) * d ..][0..d];
+                for (0..d) |i| patch_mean[i] += ptok[i] * inv_np;
+            }
         }
         tensor.ops.l2NormalizeRowsInplace(patch_mean, 1, d, 1e-12);
 
-        // Optional spatial saliency heatmap: each patch's cosine divergence from mean patch (highlights localized lesions!)
+        // Optional spatial saliency heatmap:
+        // 1. Compute per-patch cosine divergence from foreground consensus `patch_mean` (masked to foreground patches).
+        // 2. Subtract the median foreground divergence (`bg_floor`) so uniform healthy foliage maps to ~0.0 and
+        //    localized lesions/pustules stand out sharply near 1.0.
+        // 3. Flood-fill the 4-connected peak component around the maximum saliency patch for a tight `hotspotBox`.
         if (out_heatmap) |hm| {
             if (hm.len >= n_patches) {
-                var max_div: f32 = 1e-6;
+                var fg_divs = try allocator.alloc(f32, n_patches);
+                defer allocator.free(fg_divs);
+                var fg_div_n: usize = 0;
+                var max_div: f32 = 0.0;
                 for (0..n_patches) |p| {
+                    if (patch_fg[p] < 0.25) {
+                        hm[p] = 0.0;
+                        continue;
+                    }
                     const ptok = normed[(patch_tok_off + p) * d ..][0..d];
                     const sim = tensor.autograd.cosineSimilarity(ptok, patch_mean);
                     const div = @max(0.0, 1.0 - sim);
                     hm[p] = div;
+                    fg_divs[fg_div_n] = div;
+                    fg_div_n += 1;
                     if (div > max_div) max_div = div;
                 }
-                var x1: f32 = 1.0;
-                var y1: f32 = 1.0;
-                var x2: f32 = 0.0;
-                var y2: f32 = 0.0;
-                const gf: f32 = @floatFromInt(grid);
+                var bg_floor: f32 = 0.0;
+                if (fg_div_n > 0) {
+                    std.mem.sort(f32, fg_divs[0..fg_div_n], {}, std.sort.asc(f32));
+                    // 60th percentile suppresses minor edge/vein texture while isolating localized lesions
+                    bg_floor = fg_divs[(fg_div_n * 60) / 100];
+                }
+                const span = max_div - bg_floor;
+                var peak_idx: usize = 0;
+                var peak_val: f32 = 0.0;
                 for (0..n_patches) |p| {
-                    hm[p] /= max_div;
-                    if (hm[p] >= 0.65) {
-                        const gx: f32 = @floatFromInt(p % grid);
-                        const gy: f32 = @floatFromInt(p / grid);
-                        x1 = @min(x1, gx / gf);
-                        y1 = @min(y1, gy / gf);
-                        x2 = @max(x2, (gx + 1.0) / gf);
-                        y2 = @max(y2, (gy + 1.0) / gf);
+                    if (patch_fg[p] < 0.25 or span <= 1e-4) {
+                        hm[p] = 0.0;
+                        continue;
+                    }
+                    const norm_v = std.math.clamp((hm[p] - bg_floor) / span, 0.0, 1.0);
+                    hm[p] = norm_v;
+                    if (norm_v > peak_val) {
+                        peak_val = norm_v;
+                        peak_idx = p;
                     }
                 }
-                if (out_grid_size) |ogs| ogs.* = grid;
-                if (out_hotspot_box) |ohb| {
-                    ohb.* = if (x2 > x1 and y2 > y1) .{ x1, y1, x2, y2 } else .{ 0, 0, 0, 0 };
+
+                // 4-connected BFS around `peak_idx` over patches >= 0.45 for a tight single-lesion hotspot box
+                var x1: f32 = 0.0;
+                var y1: f32 = 0.0;
+                var x2: f32 = 0.0;
+                var y2: f32 = 0.0;
+                if (peak_val >= 0.45 and span > 0.02) {
+                    const visited = try allocator.alloc(u8, n_patches);
+                    defer allocator.free(visited);
+                    @memset(visited, 0);
+                    const queue = try allocator.alloc(usize, n_patches);
+                    defer allocator.free(queue);
+                    var q_head: usize = 0;
+                    var q_tail: usize = 0;
+                    visited[peak_idx] = 1;
+                    queue[q_tail] = peak_idx;
+                    q_tail += 1;
+
+                    var min_gx: usize = peak_idx % grid;
+                    var min_gy: usize = peak_idx / grid;
+                    var max_gx: usize = min_gx;
+                    var max_gy: usize = min_gy;
+
+                    while (q_head < q_tail) {
+                        const cur = queue[q_head];
+                        q_head += 1;
+                        const gx = cur % grid;
+                        const gy = cur / grid;
+                        if (gx < min_gx) min_gx = gx;
+                        if (gy < min_gy) min_gy = gy;
+                        if (gx > max_gx) max_gx = gx;
+                        if (gy > max_gy) max_gy = gy;
+
+                        const nbrs = [4]?usize{
+                            if (gx > 0) cur - 1 else null,
+                            if (gx + 1 < grid) cur + 1 else null,
+                            if (gy > 0) cur - grid else null,
+                            if (gy + 1 < grid) cur + grid else null,
+                        };
+                        for (nbrs) |nb_opt| {
+                            if (nb_opt) |nb| {
+                                if (visited[nb] == 0 and hm[nb] >= 0.45) {
+                                    visited[nb] = 1;
+                                    queue[q_tail] = nb;
+                                    q_tail += 1;
+                                }
+                            }
+                        }
+                    }
+                    const gf: f32 = @floatFromInt(grid);
+                    x1 = @as(f32, @floatFromInt(min_gx)) / gf;
+                    y1 = @as(f32, @floatFromInt(min_gy)) / gf;
+                    x2 = @as(f32, @floatFromInt(max_gx + 1)) / gf;
+                    y2 = @as(f32, @floatFromInt(max_gy + 1)) / gf;
                 }
+                if (out_grid_size) |ogs| ogs.* = grid;
+                if (out_hotspot_box) |ohb| ohb.* = .{ x1, y1, x2, y2 };
             }
         }
 
