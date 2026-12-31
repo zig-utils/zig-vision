@@ -727,6 +727,39 @@ pub const DinoV2Encoder = struct {
         if (mask_foreground) {
             const fg = try image.cv.segmentForegroundPlantMask(allocator, resized, 16);
             defer allocator.free(fg);
+            // Preserve necrotic/chlorotic/rust lesions located INSIDE the leaf silhouette:
+            // any pixel bounded on left+right AND top+bottom by green foliage belongs to the leaf!
+            const row_min = try allocator.alloc(usize, sz);
+            defer allocator.free(row_min);
+            const row_max = try allocator.alloc(usize, sz);
+            defer allocator.free(row_max);
+            const col_min = try allocator.alloc(usize, sz);
+            defer allocator.free(col_min);
+            const col_max = try allocator.alloc(usize, sz);
+            defer allocator.free(col_max);
+            @memset(row_min, sz);
+            @memset(row_max, 0);
+            @memset(col_min, sz);
+            @memset(col_max, 0);
+            for (0..sz) |y| {
+                for (0..sz) |x| {
+                    if (fg[y * sz + x] != 0) {
+                        if (x < row_min[y]) row_min[y] = x;
+                        if (x > row_max[y]) row_max[y] = x;
+                        if (y < col_min[x]) col_min[x] = y;
+                        if (y > col_max[x]) col_max[x] = y;
+                    }
+                }
+            }
+            for (0..sz) |y| {
+                if (row_min[y] >= row_max[y]) continue;
+                for (row_min[y]..row_max[y] + 1) |x| {
+                    if (y >= col_min[x] and y <= col_max[x]) {
+                        fg[y * sz + x] = 1;
+                    }
+                }
+            }
+
             var fg_px: usize = 0;
             for (fg) |m| if (m != 0) {
                 fg_px += 1;
@@ -852,48 +885,85 @@ pub const DinoV2Encoder = struct {
         }
         tensor.ops.l2NormalizeRowsInplace(patch_mean, 1, d, 1e-12);
 
-        // Optional spatial saliency heatmap:
-        // 1. Compute per-patch cosine divergence from foreground consensus `patch_mean` (masked to foreground patches).
-        // 2. Subtract the median foreground divergence (`bg_floor`) so uniform healthy foliage maps to ~0.0 and
-        //    localized lesions/pustules stand out sharply near 1.0.
-        // 3. Flood-fill the 4-connected peak component around the maximum saliency patch for a tight `hotspotBox`.
+        // Optional hybrid Neural + Agronomic spatial disease saliency heatmap:
+        // 1. Compute per-patch DINOv2 CLS-to-patch semantic affinity + divergence from foreground consensus.
+        // 2. Compute per-patch agronomic pathology stress density (chlorosis / necrosis / rust / mildew in CIELAB)
+        //    so ViT frame corners can never hijack the hotspot away from an actual leaf lesion.
+        // 3. Fuse neural + agronomic saliency, suppress background & 1-patch rim, and BFS flood-fill peak box.
         if (out_heatmap) |hm| {
             if (hm.len >= n_patches) {
-                var fg_divs = try allocator.alloc(f32, n_patches);
-                defer allocator.free(fg_divs);
-                var fg_div_n: usize = 0;
-                var max_div: f32 = 0.0;
+                const ps = self.patch_size;
+                const inv_pa: f32 = 1.0 / @as(f32, @floatFromInt(ps * ps));
+                const cls_norm = out_emb[0..d];
+
+                var raw_neural = try allocator.alloc(f32, n_patches);
+                defer allocator.free(raw_neural);
+                var raw_agro = try allocator.alloc(f32, n_patches);
+                defer allocator.free(raw_agro);
+
+                var max_neural: f32 = 1e-5;
+                var max_agro: f32 = 0.0;
+                for (0..grid) |py| {
+                    for (0..grid) |px| {
+                        const p = py * grid + px;
+                        if (patch_fg[p] < 0.25) {
+                            raw_neural[p] = 0.0;
+                            raw_agro[p] = 0.0;
+                            continue;
+                        }
+                        const is_rim = (px == 0 or px + 1 == grid or py == 0 or py + 1 == grid);
+                        const ptok = normed[(patch_tok_off + p) * d ..][0..d];
+                        const cls_aff = @max(0.0, tensor.autograd.cosineSimilarity(ptok, cls_norm));
+                        const div = @max(0.0, 1.0 - tensor.autograd.cosineSimilarity(ptok, patch_mean));
+                        const n_val = (0.5 * cls_aff + 0.5 * div) * (if (is_rim) @as(f32, 0.25) else 1.0);
+                        raw_neural[p] = n_val;
+                        if (n_val > max_neural) max_neural = n_val;
+
+                        var stress_cnt: usize = 0;
+                        for (0..ps) |dy| {
+                            const row_off = (py * ps + dy) * sz + px * ps;
+                            for (0..ps) |dx| {
+                                const pi = row_off + dx;
+                                const r = resized.pixels[pi * 3 + 0];
+                                const g = resized.pixels[pi * 3 + 1];
+                                const b = resized.pixels[pi * 3 + 2];
+                                const exg: i32 = 2 * @as(i32, g) - @as(i32, r) - @as(i32, b);
+                                const lab = image.color.rgbU8ToLab(r, g, b);
+                                const is_healthy = (exg >= 24 and lab.a < -8.0 and lab.l >= 18.0 and lab.l <= 82.0);
+                                if (!is_healthy) {
+                                    const is_rust = (lab.l >= 24.0 and lab.l <= 66.0 and lab.a >= 14.0 and lab.b >= 20.0);
+                                    const is_necro = (lab.l >= 10.0 and lab.l <= 45.0 and lab.a >= 3.0 and lab.a <= 28.0 and lab.b >= 8.0 and lab.b <= 34.0);
+                                    const is_chloro = (lab.l >= 42.0 and lab.l <= 88.0 and lab.b >= 24.0 and lab.a >= -14.0 and lab.a <= 14.0 and g >= b + 20);
+                                    if (is_rust or is_necro or is_chloro) stress_cnt += 1;
+                                }
+                            }
+                        }
+                        const a_val = @as(f32, @floatFromInt(stress_cnt)) * inv_pa;
+                        raw_agro[p] = a_val;
+                        if (a_val > max_agro) max_agro = a_val;
+                    }
+                }
+
+                var peak_idx: usize = 0;
+                var peak_val: f32 = 0.0;
+                var max_fused: f32 = 0.0;
                 for (0..n_patches) |p| {
                     if (patch_fg[p] < 0.25) {
                         hm[p] = 0.0;
                         continue;
                     }
-                    const ptok = normed[(patch_tok_off + p) * d ..][0..d];
-                    const sim = tensor.autograd.cosineSimilarity(ptok, patch_mean);
-                    const div = @max(0.0, 1.0 - sim);
-                    hm[p] = div;
-                    fg_divs[fg_div_n] = div;
-                    fg_div_n += 1;
-                    if (div > max_div) max_div = div;
+                    const nn = raw_neural[p] / max_neural;
+                    const fused = if (max_agro > 0.05)
+                        0.35 * nn + 0.65 * (raw_agro[p] / max_agro)
+                    else
+                        nn;
+                    hm[p] = fused;
+                    if (fused > max_fused) max_fused = fused;
                 }
-                var bg_floor: f32 = 0.0;
-                if (fg_div_n > 0) {
-                    std.mem.sort(f32, fg_divs[0..fg_div_n], {}, std.sort.asc(f32));
-                    // 60th percentile suppresses minor edge/vein texture while isolating localized lesions
-                    bg_floor = fg_divs[(fg_div_n * 60) / 100];
-                }
-                const span = max_div - bg_floor;
-                var peak_idx: usize = 0;
-                var peak_val: f32 = 0.0;
                 for (0..n_patches) |p| {
-                    if (patch_fg[p] < 0.25 or span <= 1e-4) {
-                        hm[p] = 0.0;
-                        continue;
-                    }
-                    const norm_v = std.math.clamp((hm[p] - bg_floor) / span, 0.0, 1.0);
-                    hm[p] = norm_v;
-                    if (norm_v > peak_val) {
-                        peak_val = norm_v;
+                    if (max_fused > 1e-4) hm[p] = std.math.clamp(hm[p] / max_fused, 0.0, 1.0) else hm[p] = 0.0;
+                    if (hm[p] > peak_val) {
+                        peak_val = hm[p];
                         peak_idx = p;
                     }
                 }
@@ -903,7 +973,7 @@ pub const DinoV2Encoder = struct {
                 var y1: f32 = 0.0;
                 var x2: f32 = 0.0;
                 var y2: f32 = 0.0;
-                if (peak_val >= 0.45 and span > 0.02) {
+                if (peak_val >= 0.45 and max_fused > 0.05) {
                     const visited = try allocator.alloc(u8, n_patches);
                     defer allocator.free(visited);
                     @memset(visited, 0);
