@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    name: Build (${{ matrix.slug }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-linux-gnu.2.17,  slug: linux-x64,     lib_dir: lib, lib_file: libzig-vision.so,    bin_file: zig-vision }
+          - { target: aarch64-linux-gnu.2.17, slug: linux-arm64,   lib_dir: lib, lib_file: libzig-vision.so,    bin_file: zig-vision }
+          - { target: x86_64-macos,           slug: darwin-x64,    lib_dir: lib, lib_file: libzig-vision.dylib, bin_file: zig-vision }
+          - { target: aarch64-macos,          slug: darwin-arm64,  lib_dir: lib, lib_file: libzig-vision.dylib, bin_file: zig-vision }
+          - { target: x86_64-windows,         slug: windows-x64,   lib_dir: bin, lib_file: zig-vision.dll,      bin_file: zig-vision.exe }
+          - { target: aarch64-windows,        slug: windows-arm64, lib_dir: bin, lib_file: zig-vision.dll,      bin_file: zig-vision.exe }
+          - { target: x86_64-freebsd,         slug: freebsd-x64,   lib_dir: lib, lib_file: libzig-vision.so,    bin_file: zig-vision }
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup Pantry
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        with:
+          version: 0.11.236
+      - name: Cross-compile CLI and FFI library (${{ matrix.slug }})
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=fast -Dtarget="${{ matrix.target }}"
+          zig build lib -Doptimize=fast -Dtarget="${{ matrix.target }}"
+          mkdir -p "prebuilt/${{ matrix.slug }}" dist
+          cp "zig-out/${{ matrix.lib_dir }}/${{ matrix.lib_file }}" "prebuilt/${{ matrix.slug }}/"
+          cp "zig-out/bin/${{ matrix.bin_file }}" "prebuilt/${{ matrix.slug }}/"
+          if [[ "${{ matrix.slug }}" == windows-* ]]; then
+            (cd zig-out/bin && zip -q "../../dist/zig-vision-${{ matrix.slug }}.zip" "${{ matrix.bin_file }}")
+          else
+            tar -czf "dist/zig-vision-${{ matrix.slug }}.tar.gz" -C "zig-out/bin" "${{ matrix.bin_file }}"
+          fi
+          tar -czf "dist/zig-vision-lib-${{ matrix.slug }}.tar.gz" -C "zig-out/${{ matrix.lib_dir }}" "${{ matrix.lib_file }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.slug }}
+          path: |
+            prebuilt/${{ matrix.slug }}
+            dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Setup Pantry
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        with:
+          version: 0.11.236
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - run: chmod +x prebuilt/*/zig-vision 2>/dev/null || true
+      - run: |
+          rm -rf zig-out
+          bun test ts
+      - name: Create GitHub release
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          version: 0.11.236
+          install: false
+          release: true
+          release-tag: ${{ github.ref_name }}
+          release-checksums: sha256
+          release-token: ${{ secrets.GITHUB_TOKEN }}
+          release-files: |
+            dist/zig-vision-linux-x64.tar.gz
+            dist/zig-vision-linux-arm64.tar.gz
+            dist/zig-vision-darwin-x64.tar.gz
+            dist/zig-vision-darwin-arm64.tar.gz
+            dist/zig-vision-windows-x64.zip
+            dist/zig-vision-windows-arm64.zip
+            dist/zig-vision-freebsd-x64.tar.gz
+            dist/zig-vision-lib-linux-x64.tar.gz
+            dist/zig-vision-lib-linux-arm64.tar.gz
+            dist/zig-vision-lib-darwin-x64.tar.gz
+            dist/zig-vision-lib-darwin-arm64.tar.gz
+            dist/zig-vision-lib-windows-x64.tar.gz
+            dist/zig-vision-lib-windows-arm64.tar.gz
+            dist/zig-vision-lib-freebsd-x64.tar.gz
+      - name: Publish Zig package to Pantry
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        with:
+          version: 0.11.236
+          install: false
+          publish: zig
+        env:
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
+      - name: Publish JS/FFI package to Pantry
+        run: pantry publish --verify-existing --ignore-scripts
+        env:
+          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
