@@ -277,6 +277,41 @@ pub fn extractAgronomicSaliencyGrid(
         out_hotspot_box.* = .{ 0, 0, 0, 0 };
     }
 }
+
+/// Crop a native-pixel sub-image around a normalized bounding box `[x1, y1, x2, y2]` expanded by
+/// `pad_frac` (e.g. `0.15`), preserving 0.2 mm fungal pycnidia and rust pustules at native resolution.
+pub fn cropNormalizedBoxRgb(
+    allocator: std.mem.Allocator,
+    img: image.RgbImage,
+    box: [4]f32,
+    pad_frac: f32,
+) !image.RgbImage {
+    const bw = @max(0.05, box[2] - box[0]);
+    const bh = @max(0.05, box[3] - box[1]);
+    const pad_x = bw * pad_frac;
+    const pad_y = bh * pad_frac;
+    const nx1 = std.math.clamp(box[0] - pad_x, 0.0, 0.95);
+    const ny1 = std.math.clamp(box[1] - pad_y, 0.0, 0.95);
+    const nx2 = std.math.clamp(box[2] + pad_x, nx1 + 0.05, 1.0);
+    const ny2 = std.math.clamp(box[3] + pad_y, ny1 + 0.05, 1.0);
+
+    const wf: f32 = @floatFromInt(img.width);
+    const hf: f32 = @floatFromInt(img.height);
+    const px1: u32 = @min(img.width - 1, @as(u32, @intFromFloat(@floor(nx1 * wf))));
+    const py1: u32 = @min(img.height - 1, @as(u32, @intFromFloat(@floor(ny1 * hf))));
+    const px2: u32 = @min(img.width, @max(px1 + 1, @as(u32, @intFromFloat(@ceil(nx2 * wf)))));
+    const py2: u32 = @min(img.height, @max(py1 + 1, @as(u32, @intFromFloat(@ceil(ny2 * hf)))));
+    const cw = px2 - px1;
+    const ch = py2 - py1;
+
+    var out = try image.RgbImage.init(allocator, cw, ch);
+    for (0..ch) |y| {
+        const src_row = (@as(usize, py1) + y) * @as(usize, img.width) + @as(usize, px1);
+        const dst_row = y * @as(usize, cw);
+        @memcpy(out.pixels[dst_row * 3 .. (dst_row + cw) * 3], img.pixels[src_row * 3 .. (src_row + cw) * 3]);
+    }
+    return out;
+}
 fn findTensorName(parsed: *const tensor.formats.safetensors.ParsedSafetensors, candidates: []const []const u8) ?[]const u8 {
     for (candidates) |name| {
         if (parsed.hasTensor(name)) return name;
@@ -712,6 +747,24 @@ pub const DinoV2Encoder = struct {
         out_grid_size: ?*usize,
         out_hotspot_box: ?*[4]f32,
     ) !void {
+        return self.extractCamHeatmap(allocator, img, mask_foreground, null, out_emb, out_heatmap, out_grid_size, out_hotspot_box);
+    }
+
+    /// Extract official DINOv2 `[CLS || mean_patch_tokens]` L2-normalized embedding (`2 * embed_dim`)
+    /// and optionally compute a `[grid x grid]` Class Activation Map (Patch-CAM) using a trained
+    /// `AgriculturalHeadBundle` (when provided & matching `outputDim()`), fused with CLS-patch affinity
+    /// and CIELAB agronomic stress density for razor-tight lesion localization.
+    pub fn extractCamHeatmap(
+        self: *const DinoV2Encoder,
+        allocator: std.mem.Allocator,
+        img: image.RgbImage,
+        mask_foreground: bool,
+        bundle_opt: ?*const ml.nn.Heads.AgriculturalHeadBundle,
+        out_emb: []f32,
+        out_heatmap: ?[]f32,
+        out_grid_size: ?*usize,
+        out_hotspot_box: ?*[4]f32,
+    ) !void {
         const out_d = self.outputDim();
         if (out_emb.len < out_d) return error.InvalidArgument;
         var resized = try image.transform.resizeBilinearRgb(allocator, img, self.input_size, self.input_size);
@@ -944,6 +997,64 @@ pub const DinoV2Encoder = struct {
                     }
                 }
 
+                // Optional trained Patch-CAM activation map: project each spatial patch token through
+                // the trained `AgriculturalHeadBundle`'s `ResidualAdapter` and top disease class weights.
+                var raw_cam = try allocator.alloc(f32, n_patches);
+                defer allocator.free(raw_cam);
+                @memset(raw_cam, 0.0);
+                var max_cam: f32 = 0.0;
+                var has_cam = false;
+                if (bundle_opt) |bundle| {
+                    if (bundle.head.in_dim == 2 * d and bundle.head.num_classes > 0) {
+                        const global_emb = try allocator.alloc(f32, 2 * d);
+                        defer allocator.free(global_emb);
+                        @memcpy(global_emb, out_emb[0 .. 2 * d]);
+                        tensor.ops.l2NormalizeRowsInplace(global_emb, 1, 2 * d, 1e-12);
+
+                        const global_adapted = try allocator.alloc(f32, 2 * d);
+                        defer allocator.free(global_adapted);
+                        try bundle.adapter.forward(allocator, global_emb, global_adapted);
+
+                        var g_l1: [3]f32 = undefined;
+                        const g_l2 = try allocator.alloc(f32, bundle.head.num_classes);
+                        defer allocator.free(g_l2);
+                        _ = bundle.head.forward(global_adapted, &g_l1, g_l2);
+
+                        var top_cls: usize = 0;
+                        for (1..bundle.head.num_classes) |c| {
+                            if (g_l2[c] > g_l2[top_cls]) top_cls = c;
+                        }
+                        const cls_w = bundle.head.l2_w[top_cls * (2 * d) .. (top_cls + 1) * (2 * d)];
+                        const patch_emb = try allocator.alloc(f32, 2 * d);
+                        defer allocator.free(patch_emb);
+                        const patch_adapted = try allocator.alloc(f32, 2 * d);
+                        defer allocator.free(patch_adapted);
+                        @memcpy(patch_emb[0..d], cls_norm);
+
+                        var min_cam: f32 = std.math.inf(f32);
+                        for (0..n_patches) |p| {
+                            if (patch_fg[p] < 0.25) continue;
+                            const ptok = normed[(patch_tok_off + p) * d ..][0..d];
+                            @memcpy(patch_emb[d .. 2 * d], ptok);
+                            tensor.ops.l2NormalizeRowsInplace(patch_emb[d .. 2 * d], 1, d, 1e-12);
+                            try bundle.adapter.forward(allocator, patch_emb, patch_adapted);
+                            var score: f32 = bundle.head.l2_b[top_cls];
+                            for (0..2 * d) |i| score += cls_w[i] * patch_adapted[i];
+                            raw_cam[p] = score;
+                            if (score < min_cam) min_cam = score;
+                        }
+                        if (std.math.isFinite(min_cam)) {
+                            for (0..n_patches) |p| {
+                                if (patch_fg[p] < 0.25) continue;
+                                const shifted = @max(0.0, raw_cam[p] - min_cam);
+                                raw_cam[p] = shifted;
+                                if (shifted > max_cam) max_cam = shifted;
+                            }
+                            has_cam = max_cam > 1e-4;
+                        }
+                    }
+                }
+
                 var peak_idx: usize = 0;
                 var peak_val: f32 = 0.0;
                 var max_fused: f32 = 0.0;
@@ -953,8 +1064,11 @@ pub const DinoV2Encoder = struct {
                         continue;
                     }
                     const nn = raw_neural[p] / max_neural;
-                    const fused = if (max_agro > 0.05)
-                        0.35 * nn + 0.65 * (raw_agro[p] / max_agro)
+                    const aa = if (max_agro > 0.05) raw_agro[p] / max_agro else 0.0;
+                    const fused = if (has_cam)
+                        (0.50 * (raw_cam[p] / max_cam) + 0.25 * nn + 0.25 * aa)
+                    else if (max_agro > 0.05)
+                        (0.35 * nn + 0.65 * aa)
                     else
                         nn;
                     hm[p] = fused;
