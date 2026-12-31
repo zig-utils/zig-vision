@@ -7,6 +7,7 @@ import {
   backendKind,
   detectMultispectral5BandChangeWaypoints,
   detectMultispectralChangeWaypoints,
+  extractGlobalAndLesionEmbeddings,
   extractImageD4Embeddings,
   extractImageEmbedding,
   extractSaliencyHeatmap,
@@ -182,6 +183,20 @@ describe('zig-vision Bun FFI', () => {
 
       const boxes = scanDroneFrameTilesNeural(chloroImg, { tileSize: 32, overlap: 0.25, gsdCm: 1.5, bundle })
       expect(boxes.length).toBeGreaterThanOrEqual(1)
+
+      // Online few-shot prototype addition + round-trip serialization (< 5 ms, no retrain)
+      const beforeOod = bundle.scoreMultiView(eOod, 1).oodDistance
+      bundle.addPrototype(3, eOod)
+      const afterOod = bundle.scoreMultiView(eOod, 1).oodDistance
+      expect(afterOod).toBeLessThan(beforeOod)
+      const serialized = bundle.serialize()
+      expect(serialized.length).toBeGreaterThan(64)
+
+      // Global + high-res lesion zoom multi-scale extraction
+      const multiScale = extractGlobalAndLesionEmbeddings(rustImg, true, null)
+      expect(multiScale.embeddings.length).toBe(2)
+      expect(multiScale.embeddings[0]!.length).toBe(32)
+      expect(multiScale.embeddings[1]!.length).toBe(32)
     } finally {
       bundle.dispose()
     }

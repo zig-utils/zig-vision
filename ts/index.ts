@@ -106,6 +106,31 @@ const symbols = {
     ],
     returns: FFIType.i32,
   },
+  zv_extract_cam_heatmap_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zv_extract_global_and_lesion_embs_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u8, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zv_bundle_add_prototype_v1: {
+    args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u64],
+    returns: FFIType.i32,
+  },
+  zv_bundle_serialize_v1: {
+    args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  zv_multispectral_5band_geotiff_change_v1: {
+    args: [
+      FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64,
+      FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.u64,
+      FFIType.ptr, FFIType.u64, FFIType.f32, FFIType.f32, FFIType.u32, FFIType.f32,
+      FFIType.ptr, FFIType.u64, FFIType.ptr,
+    ],
+    returns: FFIType.i32,
+  },
 } as const
 
 let cachedLib: ReturnType<typeof dlopen<typeof symbols>> | null = null
@@ -529,26 +554,71 @@ export function extractSaliencyHeatmap(
   imgBytes: Uint8Array,
   maskForeground = true,
   encoder: CachedEncoderHandle | null = null,
+  bundle: CachedBundleHandle | null = null,
 ): SpatialSaliencyHeatmap {
   const cap = 2048 // up to 45x45 ViT patch grids (e.g. 518/14 = 37 -> 1369 cells)
   const cells = new Float32Array(cap)
   const gridOut = new BigUint64Array(1)
   const box = new Float32Array(4)
-  const rc = getLib().symbols.zv_extract_saliency_heatmap_v1(
-    encoder ? encoder.handle : null,
-    ptr(imgBytes),
-    imgBytes.length,
-    maskForeground ? 1 : 0,
-    ptr(gridOut),
-    ptr(cells),
-    cap,
-    ptr(box),
-  )
+  const rc = bundle
+    ? getLib().symbols.zv_extract_cam_heatmap_v1(
+        encoder ? encoder.handle : null,
+        bundle.handle,
+        ptr(imgBytes),
+        imgBytes.length,
+        maskForeground ? 1 : 0,
+        ptr(gridOut),
+        ptr(cells),
+        cap,
+        ptr(box),
+      )
+    : getLib().symbols.zv_extract_saliency_heatmap_v1(
+        encoder ? encoder.handle : null,
+        ptr(imgBytes),
+        imgBytes.length,
+        maskForeground ? 1 : 0,
+        ptr(gridOut),
+        ptr(cells),
+        cap,
+        ptr(box),
+      )
   if (rc !== 0) throw new Error(`zv_extract_saliency_heatmap_v1 failed with status ${rc}`)
   const g = Number(gridOut[0]!)
   return {
     gridSize: g,
     cells: Array.from(cells.subarray(0, g * g), v => Number(v.toFixed(3))),
+    hotspotBox: [Number(box[0]!.toFixed(4)), Number(box[1]!.toFixed(4)), Number(box[2]!.toFixed(4)), Number(box[3]!.toFixed(4))],
+  }
+}
+
+export function extractGlobalAndLesionEmbeddings(
+  imgBytes: Uint8Array,
+  maskForeground = true,
+  encoder: CachedEncoderHandle | null = null,
+): { embeddings: Float32Array[], hotspotBox: [number, number, number, number] } {
+  const capPerView = encoder ? encoder.embedDim : 64
+  const out = new Float32Array(2 * capPerView)
+  const dimOut = new BigUint64Array(1)
+  const viewsOut = new BigUint64Array(1)
+  const box = new Float32Array(4)
+  const rc = getLib().symbols.zv_extract_global_and_lesion_embs_v1(
+    encoder ? encoder.handle : null,
+    ptr(imgBytes),
+    imgBytes.length,
+    maskForeground ? 1 : 0,
+    ptr(out),
+    capPerView,
+    ptr(dimOut),
+    ptr(viewsOut),
+    ptr(box),
+  )
+  if (rc !== 0) throw new Error(`zv_extract_global_and_lesion_embs_v1 failed with status ${rc}`)
+  const d = Number(dimOut[0]!)
+  const n = Number(viewsOut[0]!)
+  const embeddings: Float32Array[] = []
+  for (let i = 0; i < n; i++) embeddings.push(out.slice(i * d, (i + 1) * d))
+  return {
+    embeddings,
     hotspotBox: [Number(box[0]!.toFixed(4)), Number(box[1]!.toFixed(4)), Number(box[2]!.toFixed(4)), Number(box[3]!.toFixed(4))],
   }
 }
@@ -620,6 +690,19 @@ export class CachedBundleHandle {
       oodDistance: ood[0]!,
       hasPrototypes: hasProto[0] === 1,
     }
+  }
+
+  addPrototype(classId: number, embedding: Float32Array): void {
+    const rc = getLib().symbols.zv_bundle_add_prototype_v1(this.handle, classId, ptr(embedding), embedding.length)
+    if (rc !== 0) throw new Error(`zv_bundle_add_prototype_v1 failed with status ${rc}`)
+  }
+
+  serialize(maxBytes = 16 * 1024 * 1024): Uint8Array {
+    const out = new Uint8Array(maxBytes)
+    const outLen = new BigUint64Array(1)
+    const rc = getLib().symbols.zv_bundle_serialize_v1(this.handle, ptr(out), out.length, ptr(outLen))
+    if (rc !== 0) throw new Error(`zv_bundle_serialize_v1 failed with status ${rc}`)
+    return out.slice(0, Number(outLen[0]!))
   }
 
   dispose(): void {
@@ -902,6 +985,71 @@ export function detectMultispectral5BandChangeWaypoints(input: {
     ptr(count),
   )
   if (rc !== 0) throw new Error(`zv_multispectral_5band_change_v1 failed with status ${rc}`)
+  const n = Number(count[0]!)
+  const view = new DataView(buf)
+  const out: MultispectralMacroWaypoint[] = []
+  for (let i = 0; i < n; i++) {
+    const off = i * 28
+    out.push({
+      normX: view.getFloat32(off, true),
+      normY: view.getFloat32(off + 4, true),
+      targetAltitudeM: view.getFloat32(off + 8, true),
+      targetGsdCm: view.getFloat32(off + 12, true),
+      priorityScore: view.getFloat32(off + 16, true),
+      meanDrop: view.getFloat32(off + 20, true),
+      areaPx: view.getUint32(off + 24, true),
+    })
+  }
+  return out
+}
+
+export function detectMultispectral5BandGeotiffChangeWaypoints(input: {
+  baseGreenTiff: Uint8Array
+  baseRedTiff: Uint8Array
+  baseRedEdgeTiff: Uint8Array
+  baseNirTiff: Uint8Array
+  currGreenTiff: Uint8Array
+  currRedTiff: Uint8Array
+  currRedEdgeTiff: Uint8Array
+  currNirTiff: Uint8Array
+  currThermalTiff?: Uint8Array | null
+  minDrop?: number
+  minZ?: number
+  minPatchPx?: number
+  weatherMultiplier?: number
+  maxWaypoints?: number
+}): MultispectralMacroWaypoint[] {
+  const maxWp = input.maxWaypoints ?? 16
+  const buf = new ArrayBuffer(maxWp * 28)
+  const count = new BigUint64Array(1)
+  const rc = getLib().symbols.zv_multispectral_5band_geotiff_change_v1(
+    ptr(input.baseGreenTiff),
+    input.baseGreenTiff.length,
+    ptr(input.baseRedTiff),
+    input.baseRedTiff.length,
+    ptr(input.baseRedEdgeTiff),
+    input.baseRedEdgeTiff.length,
+    ptr(input.baseNirTiff),
+    input.baseNirTiff.length,
+    ptr(input.currGreenTiff),
+    input.currGreenTiff.length,
+    ptr(input.currRedTiff),
+    input.currRedTiff.length,
+    ptr(input.currRedEdgeTiff),
+    input.currRedEdgeTiff.length,
+    ptr(input.currNirTiff),
+    input.currNirTiff.length,
+    input.currThermalTiff ? ptr(input.currThermalTiff) : null,
+    input.currThermalTiff ? input.currThermalTiff.length : 0,
+    input.minDrop ?? 0.12,
+    input.minZ ?? 1.5,
+    input.minPatchPx ?? 4,
+    input.weatherMultiplier ?? 1.0,
+    ptr(new Uint8Array(buf)),
+    maxWp,
+    ptr(count),
+  )
+  if (rc !== 0) throw new Error(`zv_multispectral_5band_geotiff_change_v1 failed with status ${rc}`)
   const n = Number(count[0]!)
   const view = new DataView(buf)
   const out: MultispectralMacroWaypoint[] = []

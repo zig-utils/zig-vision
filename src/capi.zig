@@ -1283,6 +1283,260 @@ export fn zv_multispectral_5band_change_v1(
     return .ok;
 }
 
+/// Extract a `[grid_size x grid_size]` Class Activation Map (Patch-CAM) using optional cached
+/// DINOv2 encoder AND optional trained `AgriculturalHeadBundle`, plus tight lesion `hotspotBox`.
+export fn zv_extract_cam_heatmap_v1(
+    encoder_handle: ?*anyopaque,
+    bundle_handle: ?*anyopaque,
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    mask_foreground: u8,
+    out_grid_size: ?*usize,
+    out_cells: ?[*]f32,
+    cells_cap: usize,
+    out_hotspot_box: ?[*]f32,
+) Status {
+    const bp = img_bytes orelse return .invalid_argument;
+    const ogs = out_grid_size orelse return .invalid_argument;
+    const oc = out_cells orelse return .invalid_argument;
+    const ohb = out_hotspot_box orelse return .invalid_argument;
+    if (img_len == 0 or cells_cap < 64) return .invalid_argument;
+    const a = std.heap.c_allocator;
+
+    var rgb = image.decodeRgb(a, bp[0..img_len]) catch |err| return switch (err) {
+        error.UnsupportedFormat => .unsupported_format,
+        error.OutOfMemory => .out_of_memory,
+        else => .invalid_image,
+    };
+    defer rgb.deinit(a);
+
+    if (encoder_handle) |h| {
+        const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
+        const b_opt: ?*const vision.ml.nn.Heads.AgriculturalHeadBundle = if (bundle_handle) |bh| @ptrCast(@alignCast(bh)) else null;
+        const grid = @as(usize, enc.input_size) / enc.patch_size;
+        if (cells_cap < grid * grid) return .invalid_argument;
+        const emb = a.alloc(f32, enc.outputDim()) catch return .out_of_memory;
+        defer a.free(emb);
+        var box: [4]f32 = .{ 0, 0, 0, 0 };
+        var gs: usize = grid;
+        enc.extractCamHeatmap(a, rgb, mask_foreground != 0, b_opt, emb, oc[0 .. grid * grid], &gs, &box) catch return .out_of_memory;
+        ogs.* = gs;
+        @memcpy(ohb[0..4], &box);
+    } else {
+        var cells: [64]f32 = undefined;
+        var box: [4]f32 = .{ 0, 0, 0, 0 };
+        vision.models.backbone.extractAgronomicSaliencyGrid(a, rgb, &cells, &box) catch return .out_of_memory;
+        ogs.* = 8;
+        @memcpy(oc[0..64], &cells);
+        @memcpy(ohb[0..4], &box);
+    }
+    return .ok;
+}
+
+/// Extract 1 or 2 multi-scale embeddings from a single plant photo:
+/// - View 0: full foreground-masked leaf image (global lesion distribution)
+/// - View 1 (when a localized hotspot covering 1%..75% of the frame is detected): native-pixel
+///   high-resolution zoom crop around the hotspot (+15% margin) so sub-mm pycnidia/pustules survive.
+export fn zv_extract_global_and_lesion_embs_v1(
+    encoder_handle: ?*anyopaque,
+    img_bytes: ?[*]const u8,
+    img_len: usize,
+    mask_foreground: u8,
+    out_embs: ?[*]f32,
+    emb_cap_per_view: usize,
+    out_dim: ?*usize,
+    out_num_views: ?*usize,
+    out_hotspot_box: ?[*]f32,
+) Status {
+    const bp = img_bytes orelse return .invalid_argument;
+    const oe = out_embs orelse return .invalid_argument;
+    const od = out_dim orelse return .invalid_argument;
+    const onv = out_num_views orelse return .invalid_argument;
+    const ohb = out_hotspot_box orelse return .invalid_argument;
+    if (img_len == 0) return .invalid_argument;
+    const a = std.heap.c_allocator;
+
+    var rgb = image.decodeRgb(a, bp[0..img_len]) catch |err| return switch (err) {
+        error.UnsupportedFormat => .unsupported_format,
+        error.OutOfMemory => .out_of_memory,
+        else => .invalid_image,
+    };
+    defer rgb.deinit(a);
+
+    var box: [4]f32 = .{ 0, 0, 0, 0 };
+    var dim: usize = vision.models.backbone.AGRONOMIC_FEATURE_DIM;
+    if (encoder_handle) |h| {
+        const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
+        dim = enc.outputDim();
+        if (emb_cap_per_view < dim) return .invalid_argument;
+        const grid = @as(usize, enc.input_size) / enc.patch_size;
+        const hm = a.alloc(f32, grid * grid) catch return .out_of_memory;
+        defer a.free(hm);
+        var gs: usize = grid;
+        enc.extractEmbeddingAndHeatmap(a, rgb, mask_foreground != 0, oe[0..dim], hm, &gs, &box) catch return .out_of_memory;
+    } else {
+        if (emb_cap_per_view < dim) return .invalid_argument;
+        vision.models.backbone.extractAgronomicFeatureEmbeddingTta(a, rgb, 4, oe[0..dim]) catch return .out_of_memory;
+        var cells: [64]f32 = undefined;
+        vision.models.backbone.extractAgronomicSaliencyGrid(a, rgb, &cells, &box) catch return .out_of_memory;
+    }
+
+    var n_views: usize = 1;
+    const bw = @max(0.0, box[2] - box[0]);
+    const bh = @max(0.0, box[3] - box[1]);
+    const area = bw * bh;
+    if (area >= 0.01 and area <= 0.75) {
+        var crop = vision.models.backbone.cropNormalizedBoxRgb(a, rgb, box, 0.15) catch return .out_of_memory;
+        defer crop.deinit(a);
+        if (encoder_handle) |h| {
+            const enc: *const vision.models.backbone.DinoV2Encoder = @ptrCast(@alignCast(h));
+            enc.extractEmbedding(a, crop, false, oe[dim .. 2 * dim]) catch return .out_of_memory;
+        } else {
+            vision.models.backbone.extractAgronomicFeatureEmbeddingTta(a, crop, 4, oe[dim .. 2 * dim]) catch return .out_of_memory;
+        }
+        n_views = 2;
+    }
+
+    od.* = dim;
+    onv.* = n_views;
+    @memcpy(ohb[0..4], &box);
+    return .ok;
+}
+
+/// Online few-shot prototype update: add one verified lab/agronomist embedding to `PrototypeMemoryHead`
+/// inside a live cached `AgriculturalHeadBundle` handle in < 1 ms without full retraining.
+export fn zv_bundle_add_prototype_v1(
+    bundle_handle: ?*anyopaque,
+    class_id: u32,
+    embedding: ?[*]const f32,
+    emb_dim: usize,
+) Status {
+    const h = bundle_handle orelse return .invalid_argument;
+    const ep = embedding orelse return .invalid_argument;
+    const bundle: *vision.ml.nn.Heads.AgriculturalHeadBundle = @ptrCast(@alignCast(h));
+    if (emb_dim != bundle.head.in_dim or class_id >= bundle.prototypes.num_classes) return .invalid_argument;
+    bundle.prototypes.addPrototypeSample(class_id, ep[0..emb_dim]) catch return .invalid_argument;
+    return .ok;
+}
+
+/// Serialize a live `AgriculturalHeadBundle` handle (including newly added online prototypes)
+/// back into a `.safetensors` byte buffer for atomic disk persistence.
+export fn zv_bundle_serialize_v1(
+    bundle_handle: ?*anyopaque,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+) Status {
+    const h = bundle_handle orelse return .invalid_argument;
+    const ob = out_buf orelse return .invalid_argument;
+    const ol = out_len orelse return .invalid_argument;
+    const bundle: *const vision.ml.nn.Heads.AgriculturalHeadBundle = @ptrCast(@alignCast(h));
+    const a = std.heap.c_allocator;
+    const bytes = bundle.saveSafetensorsBytes(a) catch return .out_of_memory;
+    defer a.free(bytes);
+    if (bytes.len > out_cap) return .invalid_argument;
+    @memcpy(ob[0..bytes.len], bytes);
+    ol.* = bytes.len;
+    return .ok;
+}
+
+/// Decode 5-band 16-bit/Float32 GeoTIFF reflectance rasters (Green, Red, RedEdge, NIR + optional
+/// Thermal C) directly in Zig, compute fused NDRE + OSAVI + GNDVI + Thermal CWSI temporal anomaly
+/// patches, and emit ranked Pass-2 low-altitude macro waypoints.
+export fn zv_multispectral_5band_geotiff_change_v1(
+    base_green_tiff: ?[*]const u8,
+    base_green_len: usize,
+    base_red_tiff: ?[*]const u8,
+    base_red_len: usize,
+    base_red_edge_tiff: ?[*]const u8,
+    base_red_edge_len: usize,
+    base_nir_tiff: ?[*]const u8,
+    base_nir_len: usize,
+    curr_green_tiff: ?[*]const u8,
+    curr_green_len: usize,
+    curr_red_tiff: ?[*]const u8,
+    curr_red_len: usize,
+    curr_red_edge_tiff: ?[*]const u8,
+    curr_red_edge_len: usize,
+    curr_nir_tiff: ?[*]const u8,
+    curr_nir_len: usize,
+    curr_thermal_tiff: ?[*]const u8,
+    curr_thermal_len: usize,
+    min_drop: f32,
+    min_z: f32,
+    min_patch_px: u32,
+    weather_mult: f32,
+    out_waypoints: ?[*]MacroWaypointOut,
+    out_cap: usize,
+    out_count: ?*usize,
+) Status {
+    const bgp = base_green_tiff orelse return .invalid_argument;
+    const brp = base_red_tiff orelse return .invalid_argument;
+    const brep = base_red_edge_tiff orelse return .invalid_argument;
+    const bnp = base_nir_tiff orelse return .invalid_argument;
+    const cgp = curr_green_tiff orelse return .invalid_argument;
+    const crp = curr_red_tiff orelse return .invalid_argument;
+    const crep = curr_red_edge_tiff orelse return .invalid_argument;
+    const cnp = curr_nir_tiff orelse return .invalid_argument;
+    const oc = out_count orelse return .invalid_argument;
+    if (base_green_len == 0 or base_red_len == 0 or base_red_edge_len == 0 or base_nir_len == 0 or
+        curr_green_len == 0 or curr_red_len == 0 or curr_red_edge_len == 0 or curr_nir_len == 0) return .invalid_argument;
+
+    const a = std.heap.c_allocator;
+    const bg = image.decodeBandF32(a, bgp[0..base_green_len]) catch return .invalid_image;
+    defer bg.deinit(a);
+    const br = image.decodeBandF32(a, brp[0..base_red_len]) catch return .invalid_image;
+    defer br.deinit(a);
+    const bre = image.decodeBandF32(a, brep[0..base_red_edge_len]) catch return .invalid_image;
+    defer bre.deinit(a);
+    const bn = image.decodeBandF32(a, bnp[0..base_nir_len]) catch return .invalid_image;
+    defer bn.deinit(a);
+
+    const cg = image.decodeBandF32(a, cgp[0..curr_green_len]) catch return .invalid_image;
+    defer cg.deinit(a);
+    const cr = image.decodeBandF32(a, crp[0..curr_red_len]) catch return .invalid_image;
+    defer cr.deinit(a);
+    const cre = image.decodeBandF32(a, crep[0..curr_red_edge_len]) catch return .invalid_image;
+    defer cre.deinit(a);
+    const cn = image.decodeBandF32(a, cnp[0..curr_nir_len]) catch return .invalid_image;
+    defer cn.deinit(a);
+
+    var cth_opt: ?image.BandImageF32 = null;
+    defer if (cth_opt) |t| t.deinit(a);
+    if (curr_thermal_tiff) |ctp| {
+        if (curr_thermal_len > 0) {
+            cth_opt = image.decodeBandF32(a, ctp[0..curr_thermal_len]) catch return .invalid_image;
+        }
+    }
+
+    var base_idx = vision.drone.radiometry.computeFused5BandHealthIndex(a, bg, br, bre, bn, null) catch return .out_of_memory;
+    defer base_idx.deinit(a);
+    var curr_idx = vision.drone.radiometry.computeFused5BandHealthIndex(a, cg, cr, cre, cn, cth_opt) catch return .out_of_memory;
+    defer curr_idx.deinit(a);
+
+    const patches = vision.drone.radiometry.detectTemporalAnomalies(a, base_idx, curr_idx, min_drop, min_z, min_patch_px) catch return .out_of_memory;
+    defer a.free(patches);
+    const wps = vision.drone.radiometry.planMacroWaypoints(a, patches, weather_mult, @max(out_cap, 1)) catch return .out_of_memory;
+    defer a.free(wps);
+
+    const written = @min(wps.len, out_cap);
+    if (out_waypoints) |ow| {
+        for (0..written) |i| {
+            ow[i] = .{
+                .norm_x = wps[i].norm_x,
+                .norm_y = wps[i].norm_y,
+                .target_altitude_m = wps[i].target_altitude_m,
+                .target_gsd_cm = wps[i].target_gsd_cm,
+                .priority_score = wps[i].priority_score,
+                .mean_drop = wps[i].mean_drop,
+                .area_px = @intCast(wps[i].area_px),
+            };
+        }
+    }
+    oc.* = written;
+    return .ok;
+}
+
 test "C ABI analyzes encoded PNG plant, soil, VESS, and drone tiles end-to-end" {
     const a = std.testing.allocator;
     try std.testing.expect(zv_version_v1() >= 100);
