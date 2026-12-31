@@ -1,6 +1,6 @@
 .{
     .name = .zig_vision,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0xc228452e49387692,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -9,8 +9,8 @@
             .hash = "zig_tensor-0.1.0-Th4Fn5fCDgAe-lsdU0QgGP5B3KJYojdua9bXp3pzZfAw",
         },
         .image = .{
-            .url = "https://registry.pantry.dev/zig/packages/zig-image/0.1.0/tarball",
-            .hash = "zig_image-0.1.0-px4aXCwcAgCB_FkDIi_Mfp_56T6kMrUCDjAmZ7JGrFH4",
+            .url = "https://registry.pantry.dev/zig/packages/zig-image/0.1.2/tarball",
+            .hash = "zig_image-0.1.2-px4aXGYcAgDwReBBFGeXBSXHHRwC8PKn8YDwrQzkDScn",
         },
         .ml = .{
             .url = "https://registry.pantry.dev/zig/packages/zig-ml/0.1.0/tarball",

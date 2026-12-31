@@ -39,6 +39,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "vision", .module = lib_mod },
                 .{ .name = "image", .module = image_mod },
